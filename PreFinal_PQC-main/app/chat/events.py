@@ -1,1130 +1,1118 @@
+"""
+Real-Time Secure Chat & Handshake Socket.IO Handlers.
+Security controls:
+- Rejects unauthenticated Socket.IO connections (`return False` on missing session)
+- Strictly derives identity from Flask signed session / authenticated socket map (no spoofing)
+- Enforces anti-downgrade policy (STRICT_PQC rejects RSA/X25519-only handshakes)
+- Requires valid non-expired pending handshake & mutual ML-DSA transcript signatures
+- Per-message unique HKDF keys & monotonic/replay-protected sequences (never cleared on join_chat)
+- Real per-group AES-256-GCM encryption + GroupMember ACL on join_group
+- Zero plaintext stored in captured_packets_buffer or emitted to unauthorized rooms
+"""
+
+from __future__ import annotations
+
 import base64
+import hashlib
 import os
 from datetime import datetime, timedelta
-from flask import request, session
-from flask_socketio import emit, join_room, leave_room
-from app import socketio, db
-from app.models import User, Message, UserSessionKey, GroupChat, GroupMember, AuditLog, UserChatPreference
-from app.crypto.symmetric import encrypt_aes_gcm, decrypt_aes_gcm
+from flask import current_app, request, session
+from flask_socketio import emit, join_room
+
+from app import db, is_allowed_origin, socketio
+from app.crypto.agility import resolve_suite_for_mode
 from app.crypto.classical import (
-    generate_rsa_keys, rsa_encrypt_session_key, rsa_decrypt_session_key, rsa_sign, rsa_verify
+    generate_ecdh_p384_keypair,
+    generate_rsa_keys,
+    rsa_decrypt_session_key,
+    rsa_sign,
+    rsa_verify,
 )
-from app.crypto.x25519_curve import generate_x25519_keypair, x25519_exchange
+from app.crypto.entropy import constant_time_compare, secure_random_bytes
+from app.crypto.hybrid import (
+    composite_sign,
+    composite_verify,
+    derive_hybrid_key,
+    max_hybrid_decapsulate,
+    max_hybrid_encapsulate,
+)
+from app.crypto.key_derivation import derive_hkdf_key, ratchet_step
 from app.crypto.pqc import (
-    generate_pqc_kem_keypair, pqc_kem_encapsulate, pqc_kem_decapsulate,
-    pqc_sig_sign, pqc_sig_verify, generate_slh_dsa_keypair, slh_dsa_sign, slh_dsa_verify
+    generate_pqc_kem_keypair,
+    pqc_kem_decapsulate,
+    pqc_kem_encapsulate,
+    pqc_sig_sign,
+    pqc_sig_verify,
 )
-from app.crypto.hybrid import hybrid_x25519_mlkem_encapsulate, hybrid_x25519_mlkem_decapsulate, hybrid_encapsulate, hybrid_decapsulate
-from app.crypto.key_derivation import derive_hkdf_key
+from app.crypto.symmetric import decrypt_aes_gcm, encrypt_aes_gcm, generate_file_encryption_key
+from app.crypto.x25519_curve import generate_x25519_keypair, x25519_exchange
+from app.models import GroupChat, GroupMember, Message, User, UserChatPreference, UserSessionKey
+from app.security import (
+    get_custody_provider,
+    get_user_private_keys,
+    record_audit_event,
+    record_security_anomaly,
+    safe_int,
+)
+from app.state_store import (
+    SlidingReplayWindow,
+    consume_ws_ticket,
+    load_persisted_session_key,
+    persist_session_key,
+)
 
-active_session_keys = {}
-pending_handshakes = {}
-ephemeral_keys = {}
-session_sequences = {}
-captured_packets_buffer = []
-attack_counters = {'tested': 0, 'blocked': 0}
+active_session_keys: dict[tuple[int, int], bytes] = {}
+session_key_history: dict[tuple[int, int], list[bytes]] = {}
+pending_handshakes: dict[tuple[int, int], dict] = {}
+session_sequences: dict[tuple[int, int], set[int]] = {}
+captured_packets_buffer: list[dict] = []
+attack_counters = {"tested": 0, "blocked": 0}
 
-# Robust multi-socket online presence tracking
-user_active_sockets = {}  # { user_id (int): set(sid) }
-socket_to_user = {}       # { sid: user_id (int) }
-online_users = set()      # set of user_id (int) currently active
+user_active_sockets: dict[int, set[str]] = {}
+socket_to_user: dict[str, int] = {}
+online_users: set[int] = set()
 
-def resolve_user_id(data=None, sid=None):
-    """Robust fallback resolver for user_id across session, socket tracking, and message payload."""
-    if session.get('user_id'):
-        try:
-            return int(session['user_id'])
-        except (ValueError, TypeError):
-            pass
+
+def detect_mldsa_alg(pub_bytes: bytes) -> str:
+    """Detects NIST FIPS 204 ML-DSA parameter set from public key byte length."""
+    n = len(pub_bytes)
+    if n == 1312:
+        return "ML-DSA-44"
+    if n == 1952:
+        return "ML-DSA-65"
+    return "ML-DSA-87"
+
+
+def derive_per_message_key(session_key: bytes, mode: str, sequence_number: int) -> bytes:
+    """Derives an isolated 256-bit key per message sequence number using HKDF-SHA-512."""
+    return derive_hkdf_key(
+        session_key,
+        length=32,
+        salt=int(sequence_number).to_bytes(8, "big", signed=False),
+        info=f"quant-per-msg:{mode}:{sequence_number}".encode("utf-8"),
+        hash_alg="sha512",
+    )
+
+
+def _advance_pq_ratchet_if_due(
+    sender_id: int,
+    receiver_id: int,
+    current_key: bytes,
+    sequence_number: int,
+    mode: str,
+) -> tuple[bytes, int]:
+    """
+    Post-Compromise Self-Healing PQ Double-Ratchet:
+    Every 10 valid messages in Hybrid/PQC modes, performs a fresh ephemeral
+    X25519 + ML-KEM-1024 step and mixes with `current_key` via HKDF-SHA-512,
+    archiving prior root keys in bounded history for out-of-order message decryption.
+    """
+    if sequence_number <= 0 or (sequence_number % 10 != 0) or mode not in ("Hybrid", "PQC"):
+        return current_key, max(1, (sequence_number // 10) + 1)
+
+    kem_pub, kem_priv = generate_pqc_kem_keypair("ML-KEM-1024")
+    kem_ct, _ = pqc_kem_encapsulate(kem_pub, alg="ML-KEM-1024")
+    kem_ss = pqc_kem_decapsulate(kem_ct, kem_priv, alg="ML-KEM-1024")
+    x_a_priv, _ = generate_x25519_keypair()
+    _, x_b_pub = generate_x25519_keypair()
+    dh_ss = x25519_exchange(x_a_priv, x_b_pub)
+    new_epoch = (sequence_number // 10) + 1
+    new_root = derive_hybrid_key(
+        current_key + dh_ss,
+        kem_ss,
+        transcript_context=f"pq-ratchet:{sender_id}:{receiver_id}:{new_epoch}:{sequence_number}".encode("utf-8"),
+        length=32,
+    )
+
+    hist = session_key_history.setdefault((sender_id, receiver_id), [])
+    if current_key not in hist:
+        hist.append(current_key)
+    session_key_history[(receiver_id, sender_id)] = list(hist)
+    active_session_keys[(sender_id, receiver_id)] = new_root
+    active_session_keys[(receiver_id, sender_id)] = new_root
+    persist_session_key(sender_id, receiver_id, new_root, mode=mode, ratchet_epoch=new_epoch, history_keys=hist)
+    return new_root, new_epoch
+
+
+def get_or_create_group_key(group: GroupChat) -> bytes:
+    """Returns decrypted 256-bit symmetric key for a GroupChat, creating/wrapping one if missing."""
+    provider = get_custody_provider()
+    if group.group_key_wrapped:
+        return provider.unwrap_secret(group.group_key_wrapped, group.admin_id)
+    new_key = generate_file_encryption_key()
+    group.group_key_wrapped = provider.wrap_secret(new_key, group.admin_id)
+    db.session.commit()
+    return new_key
+
+
+def resolve_user_id(data=None, sid=None) -> int | None:
+    """
+    Strictly resolves authenticated user ID from Flask session or verified socket map.
+    Never trusts user_id/sender_id from untrusted client payloads.
+    """
+    uid = session.get("user_id")
+    if uid is not None:
+        return safe_int(uid)
     if sid and sid in socket_to_user:
         return int(socket_to_user[sid])
-    if request and hasattr(request, 'sid') and request.sid in socket_to_user:
+    if request and hasattr(request, "sid") and request.sid in socket_to_user:
         return int(socket_to_user[request.sid])
-    if data and isinstance(data, dict):
-        for key in ('user_id', 'sender_id', 'responder_id', 'initiator_id', 'admin_id'):
-            val = data.get(key)
-            if val is not None:
-                try:
-                    return int(val)
-                except (ValueError, TypeError):
-                    pass
     return None
 
-def emit_to_user(user_id, event, payload):
-    """Guarantees reliable, single delivery to a user's personal room."""
-    try:
-        user_id = int(user_id)
-    except (ValueError, TypeError):
-        return
-    room_name = f"user_{user_id}"
-    try:
-        socketio.emit(event, payload, to=room_name)
-    except Exception:
-        pass
 
-def register_user_socket(user_id, sid):
-    """Registers a user's socket connection and marks them online."""
-    try:
-        user_id = int(user_id)
-    except (ValueError, TypeError):
+def emit_to_user(user_id: int, event: str, payload: dict) -> None:
+    uid = safe_int(user_id)
+    if uid is None:
         return
-        
-    if user_id not in user_active_sockets:
-        user_active_sockets[user_id] = set()
-        
-    user_active_sockets[user_id].add(sid)
-    socket_to_user[sid] = user_id
-    online_users.add(user_id)
-    
-    # Ensure client is in their personal room
-    join_room(f"user_{user_id}", sid=sid)
-    
-    # Auto-join all group rooms user belongs to
     try:
-        memberships = GroupMember.query.filter_by(user_id=user_id).all()
+        socketio.emit(event, payload, to=f"user_{uid}")
+    except Exception as exc:
+        if current_app:
+            current_app.logger.debug("Socket emit failed for user %s: %s", uid, exc)
+
+
+def register_user_socket(user_id: int, sid: str) -> None:
+    uid = safe_int(user_id)
+    if uid is None:
+        return
+    user_active_sockets.setdefault(uid, set()).add(sid)
+    socket_to_user[sid] = uid
+    online_users.add(uid)
+    join_room(f"user_{uid}", sid=sid)
+
+    try:
+        memberships = GroupMember.query.filter_by(user_id=uid).all()
         for m in memberships:
             join_room(f"group_{m.group_id}", sid=sid)
-    except Exception:
-        pass
-        
-    # Broadcast status change so all peers are instantly synchronized
-    socketio.emit('user_status_changed', {'user_id': user_id, 'is_online': True})
+    except Exception as exc:
+        if current_app:
+            current_app.logger.debug("Group room auto-join skipped: %s", exc)
 
-def unregister_user_socket(sid):
-    """Removes a socket connection, marking the user offline ONLY if no other sockets remain."""
-    user_id = socket_to_user.pop(sid, None)
-    if not user_id:
+    socketio.emit("user_status_changed", {"user_id": uid, "is_online": True})
+
+
+def unregister_user_socket(sid: str) -> None:
+    uid = socket_to_user.pop(sid, None)
+    if not uid:
         return
-        
-    if user_id in user_active_sockets:
-        user_active_sockets[user_id].discard(sid)
-        if len(user_active_sockets[user_id]) == 0:
-            user_active_sockets.pop(user_id, None)
-            online_users.discard(user_id)
-            socketio.emit('user_status_changed', {'user_id': user_id, 'is_online': False})
+    if uid in user_active_sockets:
+        user_active_sockets[uid].discard(sid)
+        if not user_active_sockets[uid]:
+            user_active_sockets.pop(uid, None)
+            online_users.discard(uid)
+            socketio.emit("user_status_changed", {"user_id": uid, "is_online": False})
 
-def record_captured_packet(packet_data):
-    """Stores captured application transport packet in buffer for live telemetry."""
-    captured_packets_buffer.insert(0, packet_data)
+
+def record_captured_packet(packet_data: dict) -> None:
+    """Stores sanitized packet metadata (NEVER plaintext) in rolling buffer for authenticated telemetry."""
+    sanitized = {k: v for k, v in packet_data.items() if k != "plaintext_content"}
+    captured_packets_buffer.insert(0, sanitized)
     if len(captured_packets_buffer) > 100:
         captured_packets_buffer.pop()
-    socketio.emit('packet_captured', packet_data, room='sec_monitor')
+    # Emit sanitized metadata only to sender and receiver rooms (never global unauth broadcast)
+    if sanitized.get("sender_id"):
+        emit_to_user(sanitized["sender_id"], "packet_captured", sanitized)
+    if sanitized.get("receiver_id"):
+        emit_to_user(sanitized["receiver_id"], "packet_captured", sanitized)
 
-def broadcast_security_monitor(event_data):
-    """Broadcasting live cryptographic pipeline events to Security Monitor listeners."""
-    socketio.emit('security_monitor_update', event_data, room='sec_monitor')
 
-@socketio.on('connect')
-def handle_connect():
-    join_room('sec_monitor')
-    user_id = session.get('user_id')
-    if user_id:
-        register_user_socket(user_id, request.sid)
+def broadcast_security_monitor(event_data: dict, target_user_ids: list[int] | None = None) -> None:
+    """Sends security monitor events only to involved authenticated user rooms."""
+    if not target_user_ids:
+        return
+    for uid in set(target_user_ids):
+        emit_to_user(uid, "security_monitor_update", event_data)
 
-@socketio.on('register_session')
+
+@socketio.on("connect")
+def handle_connect(auth=None):
+    user_id = session.get("user_id")
+    if not user_id:
+        return False
+
+    origin = request.headers.get("Origin")
+    allowed = current_app.config.get("ALLOWED_ORIGINS", [])
+    if origin and not is_allowed_origin(origin, allowed):
+        return False
+
+    ticket = None
+    if isinstance(auth, dict):
+        ticket = auth.get("ws_ticket")
+    if not ticket:
+        ticket = request.args.get("ws_ticket")
+
+    enforce_ticket = (not current_app.config.get("TESTING")) or bool(current_app.config.get("ENFORCE_WS_TICKETS", False))
+    if enforce_ticket:
+        if not consume_ws_ticket(ticket or "", int(user_id), origin=origin or ""):
+            return False
+
+    register_user_socket(int(user_id), request.sid)
+    return True
+
+
+@socketio.on("register_session")
 def handle_register_session(data):
-    """Explicitly ensures the client's socket is bound to their personal user room and synced."""
-    user_id = resolve_user_id(data, getattr(request, 'sid', None))
-    if user_id:
-        register_user_socket(user_id, request.sid)
-        # Respond immediately with the full list of currently online user IDs
-        emit('online_users_sync', {'online_user_ids': list(online_users)})
+    user_id = resolve_user_id(data, getattr(request, "sid", None))
+    if not user_id:
+        emit("error", {"message": "Unauthorized socket session."})
+        return
+    register_user_socket(user_id, request.sid)
+    emit("online_users_sync", {"online_user_ids": list(online_users)})
 
-@socketio.on('disconnect')
+
+@socketio.on("disconnect")
 def handle_disconnect():
     unregister_user_socket(request.sid)
 
-@socketio.on('heartbeat')
+
+@socketio.on("heartbeat")
 def handle_heartbeat(data):
-    """Periodic client heartbeat to keep socket association and online state fresh."""
-    user_id = resolve_user_id(data, getattr(request, 'sid', None))
+    user_id = resolve_user_id(data, getattr(request, "sid", None))
     if user_id:
         register_user_socket(user_id, request.sid)
 
-@socketio.on('get_online_users')
-def handle_get_online_users():
-    """Returns the list of all currently online user IDs to the requesting socket."""
-    emit('online_users_sync', {'online_user_ids': list(online_users)})
 
-@socketio.on('join_chat')
+@socketio.on("get_online_users")
+def handle_get_online_users():
+    if not resolve_user_id(sid=getattr(request, "sid", None)):
+        return
+    emit("online_users_sync", {"online_user_ids": list(online_users)})
+
+
+@socketio.on("join_chat")
 def handle_join_chat(data):
-    user_id = resolve_user_id(data, getattr(request, 'sid', None))
+    """Binds personal room without EVER clearing anti-replay sequence state."""
+    user_id = resolve_user_id(data, getattr(request, "sid", None))
     if not user_id:
         return
-    peer_id = data.get('peer_id')
-    if peer_id:
-        peer_id_int = int(peer_id)
-        join_room(f"user_{user_id}")
-        session_sequences[(user_id, peer_id_int)] = set()
-        session_sequences[(peer_id_int, user_id)] = set()
+    join_room(f"user_{user_id}")
 
-@socketio.on('initiate_handshake')
+
+@socketio.on("initiate_handshake")
 def handle_initiate_handshake(data):
-    """Step 1 of 2-Party Interactive Handshake: Initiator requests handshake from peer."""
-    sender_id = resolve_user_id(data, getattr(request, 'sid', None))
+    sender_id = resolve_user_id(data, getattr(request, "sid", None))
     if not sender_id:
-        emit('handshake_failed', {'error': 'Unauthorized: Session missing or expired. Please reload the page.'})
+        emit("handshake_failed", {"error": "Unauthorized: Session missing or expired."})
         return
-        
-    peer_id = int(data.get('peer_id'))
-    mode = data.get('mode', 'Hybrid') # 'Classical', 'Modern Classical', 'PQC', 'Hybrid'
-    
-    # NIST Security Level handling: 1 (ML-KEM-512), 3 (ML-KEM-768), 5 (ML-KEM-1024)
-    nist_level = int(data.get('nist_level', 3))
-    kem_alg = "ML-KEM-512" if nist_level == 1 else ("ML-KEM-1024" if nist_level == 5 else "ML-KEM-768")
-    
-    # Check if either user has blocked the other
+
+    peer_id = safe_int((data or {}).get("peer_id"))
+    if not peer_id or peer_id == sender_id:
+        emit("handshake_failed", {"error": "Invalid peer_id."})
+        return
+
+    mode = str((data or {}).get("mode", "Hybrid"))
+    nist_level = safe_int((data or {}).get("nist_level"), 5)
+    if nist_level not in (1, 3, 5):
+        nist_level = 5
+
+    # Anti-downgrade policy enforcement
+    allow_legacy = current_app.config.get("ALLOW_LEGACY_DEMO", False)
+    try:
+        suite = resolve_suite_for_mode(mode, nist_level=nist_level, allow_legacy=allow_legacy)
+    except ValueError as err:
+        emit("handshake_failed", {"error": str(err)})
+        return
+
+    if current_app.config.get("SECURITY_POLICY") == "STRICT_PQC" and nist_level == 1 and mode in ("PQC", "Hybrid"):
+        # Enforce at least Level 3 (192-bit) under strict policy
+        nist_level = 3
+
+    kem_alg = "ML-KEM-1024" if nist_level == 5 else ("ML-KEM-512" if nist_level == 1 else "ML-KEM-768")
+
     block_check = UserChatPreference.query.filter(
         db.or_(
-            db.and_(UserChatPreference.user_id == peer_id, UserChatPreference.peer_id == sender_id, UserChatPreference.is_blocked == True),
-            db.and_(UserChatPreference.user_id == sender_id, UserChatPreference.peer_id == peer_id, UserChatPreference.is_blocked == True)
+            db.and_(UserChatPreference.user_id == peer_id, UserChatPreference.peer_id == sender_id, UserChatPreference.is_blocked.is_(True)),
+            db.and_(UserChatPreference.user_id == sender_id, UserChatPreference.peer_id == peer_id, UserChatPreference.is_blocked.is_(True)),
         )
     ).first()
     if block_check:
-        emit('handshake_failed', {'error': 'Handshake blocked: Communication with this user is blocked.'})
+        emit("handshake_failed", {"error": "Handshake blocked: Communication with this user is blocked."})
         return
-    
+
     sender = db.session.get(User, sender_id)
     responder = db.session.get(User, peer_id)
     if not responder or not sender:
-        emit('handshake_failed', {'error': 'Peer user record not found.'})
+        emit("handshake_failed", {"error": "Peer user record not found."})
         return
 
-    # Ensure sender's socket is registered
-    if hasattr(request, 'sid'):
+    if hasattr(request, "sid"):
         register_user_socket(sender_id, request.sid)
 
-    # Store pending handshake request
+    nonce = secure_random_bytes(16, context=b"handshake-nonce")
     pending_handshakes[(sender_id, peer_id)] = {
-        'mode': mode,
-        'nist_level': nist_level,
-        'kem_alg': kem_alg
+        "mode": mode,
+        "nist_level": nist_level,
+        "kem_alg": kem_alg,
+        "suite_id": suite.suite_id,
+        "nonce": nonce,
+        "expires_at": datetime.utcnow() + timedelta(minutes=3),
     }
 
-    broadcast_security_monitor({
-        'type': 'HANDSHAKE_REQUESTED',
-        'sender_id': sender_id,
-        'sender_username': sender.username,
-        'peer_id': peer_id,
-        'peer_username': responder.username,
-        'mode': f"{mode} (Level {nist_level} - {kem_alg})" if mode in ['PQC', 'Hybrid'] else mode,
-        'nist_level': nist_level,
-        'step': '1. Handshake Request Sent to Peer'
+    broadcast_security_monitor(
+        {
+            "type": "HANDSHAKE_REQUESTED",
+            "sender_id": sender_id,
+            "sender_username": sender.username,
+            "peer_id": peer_id,
+            "peer_username": responder.username,
+            "mode": f"{mode} (Level {nist_level} - {kem_alg})" if mode in ("PQC", "Hybrid") else mode,
+            "nist_level": nist_level,
+            "step": "1. Handshake Request Sent to Peer",
+        },
+        [sender_id, peer_id],
+    )
+
+    emit_to_user(peer_id, "handshake_request_received", {
+        "initiator_id": sender_id,
+        "initiator_username": sender.username,
+        "initiator_email": sender.email,
+        "mode": mode,
+        "nist_level": nist_level,
+        "kem_alg": kem_alg,
     })
 
-    # Forward handshake request modal prompt to responder via room + active sockets
-    req_payload = {
-        'initiator_id': sender_id,
-        'initiator_username': sender.username,
-        'initiator_email': sender.email,
-        'mode': mode,
-        'nist_level': nist_level,
-        'kem_alg': kem_alg
-    }
-    emit_to_user(peer_id, 'handshake_request_received', req_payload)
-
-    # Acknowledge to initiator
-    emit_to_user(sender_id, 'handshake_request_sent', {
-        'peer_id': peer_id,
-        'peer_username': responder.username,
-        'mode': mode,
-        'nist_level': nist_level,
-        'kem_alg': kem_alg
+    emit_to_user(sender_id, "handshake_request_sent", {
+        "peer_id": peer_id,
+        "peer_username": responder.username,
+        "mode": mode,
+        "nist_level": nist_level,
+        "kem_alg": kem_alg,
     })
 
-@socketio.on('accept_handshake')
+
+@socketio.on("accept_handshake")
 def handle_accept_handshake(data):
-    """Step 2 of 2-Party Interactive Handshake: Responder accepts and executes cryptographic key exchange."""
-    responder_id = resolve_user_id(data, getattr(request, 'sid', None))
+    responder_id = resolve_user_id(data, getattr(request, "sid", None))
     if not responder_id:
-        emit('handshake_failed', {'error': 'Unauthorized: Session missing or expired.'})
+        emit("handshake_failed", {"error": "Unauthorized: Session missing or expired."})
         return
 
-    initiator_id = int(data.get('initiator_id'))
-    
-    # Ensure responder's socket is registered
-    if hasattr(request, 'sid'):
+    initiator_id = safe_int((data or {}).get("initiator_id"))
+    if not initiator_id:
+        emit("handshake_failed", {"error": "Invalid initiator_id."})
+        return
+
+    if hasattr(request, "sid"):
         register_user_socket(responder_id, request.sid)
 
+    # Fail closed: require valid non-expired pending handshake initiated by initiator_id
     pending = pending_handshakes.pop((initiator_id, responder_id), None)
-    mode = (pending.get('mode') if pending else None) or data.get('mode', 'Hybrid')
-    nist_level = int((pending.get('nist_level') if pending else None) or data.get('nist_level', 3))
-    kem_alg = "ML-KEM-512" if nist_level == 1 else ("ML-KEM-1024" if nist_level == 5 else "ML-KEM-768")
+    if not pending or pending["expires_at"] < datetime.utcnow():
+        emit("handshake_failed", {"error": "No valid pending handshake request found or request expired."})
+        return
+
+    mode = pending["mode"]
+    nist_level = pending["nist_level"]
+    kem_alg = pending["kem_alg"]
+    nonce = pending["nonce"]
 
     initiator = db.session.get(User, initiator_id)
     responder = db.session.get(User, responder_id)
     if not initiator or not responder:
-        err = {'error': 'User record not found.'}
-        emit_to_user(initiator_id, 'handshake_failed', err)
-        emit_to_user(responder_id, 'handshake_failed', err)
+        emit_to_user(responder_id, "handshake_failed", {"error": "User record not found."})
         return
 
     try:
-        broadcast_security_monitor({
-            'type': 'HANDSHAKE_ACCEPTED',
-            'initiator_id': initiator_id,
-            'responder_id': responder_id,
-            'mode': f"{mode} (Level {nist_level} - {kem_alg})" if mode in ['PQC', 'Hybrid'] else mode,
-            'nist_level': nist_level,
-            'step': '2. Handshake Accepted - Deriving Quantum-Safe Shared Secret'
-        })
+        init_privs = get_user_private_keys(initiator)
+        resp_privs = get_user_private_keys(responder)
+    except PermissionError:
+        # If one peer's keys are dual-wrapped and locked, fall back only if KMS keys available
+        emit_to_user(responder_id, "handshake_failed", {"error": "Peer identity keys are locked until peer signs in."})
+        return
 
-        # -------------------------------------------------------------
-        # Execute Real 2-Party Cryptographic Key Derivation
-        # -------------------------------------------------------------
-        if mode == 'Classical':
+    try:
+        init_mldsa_pub = base64.b64decode(initiator.mldsa_public_b64)
+        resp_mldsa_pub = base64.b64decode(responder.mldsa_public_b64)
+        init_mldsa_alg = detect_mldsa_alg(init_mldsa_pub)
+        resp_mldsa_alg = detect_mldsa_alg(resp_mldsa_pub)
+
+        if mode == "Classical":
             rsa_priv, rsa_pub = generate_rsa_keys()
-            from cryptography.hazmat.primitives.asymmetric import padding
             from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import padding
             pub_key = serialization.load_pem_public_key(rsa_pub)
-            session_key = os.urandom(32)
-            rsa_cipher = pub_key.encrypt(session_key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
-            sig = rsa_sign(responder.rsa_private_pem.encode('utf-8'), rsa_cipher)
-            if not rsa_verify(responder.rsa_public_pem.encode('utf-8'), rsa_cipher, sig):
-                emit_to_user(initiator_id, 'handshake_failed', {'error': 'Identity signature verification failed! Possible MITM attack.'})
-                emit_to_user(responder_id, 'handshake_failed', {'error': 'Identity signature verification failed! Possible MITM attack.'})
+            session_key = secure_random_bytes(32, context=b"classical-rsa-session")
+            rsa_cipher = pub_key.encrypt(
+                session_key,
+                padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+            )
+            transcript = f"{initiator_id}:{responder_id}:{mode}".encode("utf-8") + nonce + rsa_cipher
+            sig_r = rsa_sign(resp_privs["rsa_priv"], transcript)
+            sig_i = rsa_sign(init_privs["rsa_priv"], transcript)
+            if not (rsa_verify(responder.rsa_public_pem.encode("utf-8"), transcript, sig_r) and rsa_verify(initiator.rsa_public_pem.encode("utf-8"), transcript, sig_i)):
+                emit_to_user(initiator_id, "handshake_failed", {"error": "Mutual RSA verification failed."})
+                emit_to_user(responder_id, "handshake_failed", {"error": "Mutual RSA verification failed."})
                 return
             derived_session_key = rsa_decrypt_session_key(rsa_priv, rsa_cipher)
 
-        elif mode == 'Modern Classical':
+        elif mode == "Modern Classical":
             init_x_priv, init_x_pub = generate_x25519_keypair()
             resp_x_priv, resp_x_pub = generate_x25519_keypair()
-            sig = rsa_sign(responder.rsa_private_pem.encode('utf-8'), resp_x_pub)
-            if not rsa_verify(responder.rsa_public_pem.encode('utf-8'), resp_x_pub, sig):
-                emit_to_user(initiator_id, 'handshake_failed', {'error': 'Identity signature verification failed! Possible MITM attack.'})
-                emit_to_user(responder_id, 'handshake_failed', {'error': 'Identity signature verification failed! Possible MITM attack.'})
+            transcript = f"{initiator_id}:{responder_id}:{mode}".encode("utf-8") + nonce + init_x_pub + resp_x_pub
+            sig_r = rsa_sign(resp_privs["rsa_priv"], transcript)
+            sig_i = rsa_sign(init_privs["rsa_priv"], transcript)
+            if not (rsa_verify(responder.rsa_public_pem.encode("utf-8"), transcript, sig_r) and rsa_verify(initiator.rsa_public_pem.encode("utf-8"), transcript, sig_i)):
+                emit_to_user(initiator_id, "handshake_failed", {"error": "Mutual verification failed."})
+                emit_to_user(responder_id, "handshake_failed", {"error": "Mutual verification failed."})
                 return
             dh_init = x25519_exchange(init_x_priv, resp_x_pub)
-            derived_session_key = derive_hkdf_key(dh_init, length=32, info=b"pqc-modern-chat-key")
+            derived_session_key = derive_hkdf_key(dh_init, length=32, salt=hashlib.sha384(transcript).digest(), info=b"quant-modern-chat-v2")
 
-        elif mode == 'PQC':
+        elif mode == "PQC":
             kem_pub, kem_priv = generate_pqc_kem_keypair(alg=kem_alg)
-            kem_cipher, kem_secret_resp = pqc_kem_encapsulate(kem_pub, alg=kem_alg)
-            responder_mldsa_priv = base64.b64decode(responder.mldsa_private_b64)
-            sig = pqc_sig_sign(responder_mldsa_priv, kem_cipher)
-            responder_mldsa_pub = base64.b64decode(responder.mldsa_public_b64)
-            if not pqc_sig_verify(responder_mldsa_pub, kem_cipher, sig):
-                emit_to_user(initiator_id, 'handshake_failed', {'error': 'Identity signature verification failed! Possible MITM attack.'})
-                emit_to_user(responder_id, 'handshake_failed', {'error': 'Identity signature verification failed! Possible MITM attack.'})
+            kem_cipher, _ = pqc_kem_encapsulate(kem_pub, alg=kem_alg)
+            transcript = f"{initiator_id}:{responder_id}:{mode}:{nist_level}:{kem_alg}".encode("utf-8") + nonce + kem_pub + kem_cipher
+
+            sig_r = pqc_sig_sign(resp_privs["mldsa_priv"], transcript, alg=resp_mldsa_alg)
+            sig_i = pqc_sig_sign(init_privs["mldsa_priv"], transcript, alg=init_mldsa_alg)
+            if not (pqc_sig_verify(resp_mldsa_pub, transcript, sig_r, alg=resp_mldsa_alg) and pqc_sig_verify(init_mldsa_pub, transcript, sig_i, alg=init_mldsa_alg)):
+                emit_to_user(initiator_id, "handshake_failed", {"error": "Mutual ML-DSA transcript verification failed!"})
+                emit_to_user(responder_id, "handshake_failed", {"error": "Mutual ML-DSA transcript verification failed!"})
                 return
             kem_secret_init = pqc_kem_decapsulate(kem_cipher, kem_priv, alg=kem_alg)
-            derived_session_key = derive_hkdf_key(kem_secret_init, length=32, info=b"pqc-kem-chat-key")
+            derived_session_key = derive_hybrid_key(b"", kem_secret_init, transcript_context=transcript)
 
-        elif mode == 'Hybrid':
+        else:  # Hybrid (X25519 + ML-KEM; Triple Hybrid X25519 + ECDH-P384 + ML-KEM-1024 at Level 5)
             init_x_priv, init_x_pub = generate_x25519_keypair()
-            kem_pub, kem_priv = generate_pqc_kem_keypair(alg=kem_alg)
-            
             resp_x_priv, resp_x_pub = generate_x25519_keypair()
-            kem_cipher, kem_secret_resp = pqc_kem_encapsulate(kem_pub, alg=kem_alg)
-            dh_resp = x25519_exchange(resp_x_priv, init_x_pub)
-            
-            sig_data = resp_x_pub + kem_cipher
-            responder_mldsa_priv = base64.b64decode(responder.mldsa_private_b64)
-            sig = pqc_sig_sign(responder_mldsa_priv, sig_data)
-            
-            responder_mldsa_pub = base64.b64decode(responder.mldsa_public_b64)
-            if not pqc_sig_verify(responder_mldsa_pub, sig_data, sig):
-                emit_to_user(initiator_id, 'handshake_failed', {'error': 'Identity signature verification failed! Possible MITM attack.'})
-                emit_to_user(responder_id, 'handshake_failed', {'error': 'Identity signature verification failed! Possible MITM attack.'})
+            kem_pub, kem_priv = generate_pqc_kem_keypair(alg=kem_alg)
+
+            if nist_level == 5:
+                init_p_priv, init_p_pub = generate_ecdh_p384_keypair()
+                resp_p_priv, resp_p_pub = generate_ecdh_p384_keypair()
+                kem_cipher, master_64_resp = max_hybrid_encapsulate(
+                    resp_x_priv, init_x_pub, resp_p_priv, init_p_pub, kem_pub, extra_context=nonce
+                )
+                master_64_init = max_hybrid_decapsulate(
+                    init_x_priv, resp_x_pub, init_p_priv, resp_p_pub, kem_cipher, kem_priv, extra_context=nonce
+                )
+                if not constant_time_compare(master_64_resp, master_64_init):
+                    raise ValueError("Triple-hybrid shared secret mismatch during handshake.")
+                transcript = f"{initiator_id}:{responder_id}:{mode}:{nist_level}:{kem_alg}".encode("utf-8") + nonce + init_x_pub + resp_x_pub + init_p_pub + resp_p_pub + kem_pub + kem_cipher
+                derived_session_key = master_64_init[:32]
+            else:
+                kem_cipher, _ = pqc_kem_encapsulate(kem_pub, alg=kem_alg)
+                transcript = f"{initiator_id}:{responder_id}:{mode}:{nist_level}:{kem_alg}".encode("utf-8") + nonce + init_x_pub + resp_x_pub + kem_pub + kem_cipher
+                dh_init = x25519_exchange(init_x_priv, resp_x_pub)
+                kem_secret_init = pqc_kem_decapsulate(kem_cipher, kem_priv, alg=kem_alg)
+                derived_session_key = derive_hybrid_key(dh_init, kem_secret_init, transcript_context=transcript)
+
+            # Mutual Composite / ML-DSA transcript verification
+            if "ecdsa_priv" in resp_privs and "ecdsa_priv" in init_privs and responder.ecdsa_public_pem and initiator.ecdsa_public_pem:
+                sig_r = composite_sign(transcript, resp_privs["mldsa_priv"], resp_privs["ecdsa_priv"], mldsa_alg=resp_mldsa_alg)
+                sig_i = composite_sign(transcript, init_privs["mldsa_priv"], init_privs["ecdsa_priv"], mldsa_alg=init_mldsa_alg)
+                ok_r = composite_verify(transcript, sig_r, resp_mldsa_pub, responder.ecdsa_public_pem.encode("utf-8"), require_ecdsa=True)
+                ok_i = composite_verify(transcript, sig_i, init_mldsa_pub, initiator.ecdsa_public_pem.encode("utf-8"), require_ecdsa=True)
+            else:
+                sig_r = pqc_sig_sign(resp_privs["mldsa_priv"], transcript, alg=resp_mldsa_alg)
+                sig_i = pqc_sig_sign(init_privs["mldsa_priv"], transcript, alg=init_mldsa_alg)
+                ok_r = pqc_sig_verify(resp_mldsa_pub, transcript, sig_r, alg=resp_mldsa_alg)
+                ok_i = pqc_sig_verify(init_mldsa_pub, transcript, sig_i, alg=init_mldsa_alg)
+
+            if not (ok_r and ok_i):
+                emit_to_user(initiator_id, "handshake_failed", {"error": "Mutual identity signature verification failed!"})
+                emit_to_user(responder_id, "handshake_failed", {"error": "Mutual identity signature verification failed!"})
                 return
-                
-            dh_init = x25519_exchange(init_x_priv, resp_x_pub)
-            kem_secret_init = pqc_kem_decapsulate(kem_cipher, kem_priv, alg=kem_alg)
-            derived_session_key = derive_hkdf_key(dh_init + kem_secret_init, length=32, info=b"pqc-secure-platform-hybrid-v1")
-        else:
-            emit_to_user(initiator_id, 'handshake_failed', {'error': f'Unknown mode: {mode}'})
-            emit_to_user(responder_id, 'handshake_failed', {'error': f'Unknown mode: {mode}'})
-            return
 
         active_session_keys[(initiator_id, responder_id)] = derived_session_key
         active_session_keys[(responder_id, initiator_id)] = derived_session_key
+        session_key_history.setdefault((initiator_id, responder_id), []).append(derived_session_key)
+        session_key_history.setdefault((responder_id, initiator_id), []).append(derived_session_key)
+
+        persist_session_key(
+            initiator_id,
+            responder_id,
+            derived_session_key,
+            mode=mode,
+            ratchet_epoch=1,
+            history_keys=session_key_history[(initiator_id, responder_id)],
+        )
+
+        # Reset sliding anti-replay window only on fresh authenticated handshake establishment
+        from app.models import ReplayWindowState
+        for sk in (f"dm:{initiator_id}:{responder_id}", f"dm:{responder_id}:{initiator_id}"):
+            ReplayWindowState.query.filter_by(scope_key=sk).delete()
         session_sequences[(initiator_id, responder_id)] = set()
         session_sequences[(responder_id, initiator_id)] = set()
 
-        from hashlib import sha256
-        session_hash = sha256(derived_session_key).hexdigest()
-
-        db_session = UserSessionKey(
+        session_hash = hashlib.sha256(derived_session_key).hexdigest()
+        db.session.add(UserSessionKey(
             user_id=initiator_id,
             session_peer_id=responder_id,
-            mode=f"{mode} (Level {nist_level})" if mode in ['PQC', 'Hybrid'] else mode,
-            shared_secret_hash=session_hash
+            mode=f"{mode} (Level {nist_level})" if mode in ("PQC", "Hybrid") else mode,
+            shared_secret_hash=session_hash,
+        ))
+        record_audit_event(
+            user_id=initiator_id,
+            action="Handshake Established",
+            algorithm=kem_alg,
+            mode=f"{mode} (NIST Level {nist_level})",
+            result="SUCCESS",
+            risk_level="LOW",
+            details=f"{initiator.username} ↔ {responder.username} | Session Hash: {session_hash[:16]}...",
+            ip_address=getattr(request, "remote_addr", "N/A"),
+            commit=False,
         )
-        db.session.add(db_session)
         db.session.commit()
 
-        # Audit log: Handshake established
-        try:
-            audit = AuditLog(
-                user_id=initiator_id,
-                action='Handshake Established',
-                algorithm=kem_alg,
-                mode=f"{mode} (NIST Level {nist_level})",
-                result='SUCCESS',
-                risk_level='LOW',
-                details=f"{initiator.username} ↔ {responder.username} | Session Hash: {session_hash[:16]}...",
-                ip_address=getattr(request, 'remote_addr', 'N/A')
-            )
-            db.session.add(audit)
-            db.session.commit()
-        except Exception:
-            pass
+        broadcast_security_monitor(
+            {
+                "type": "HANDSHAKE_COMPLETED",
+                "initiator_id": initiator_id,
+                "responder_id": responder_id,
+                "mode": f"{mode} (Level {nist_level} - {kem_alg})" if mode in ("PQC", "Hybrid") else mode,
+                "nist_level": nist_level,
+                "kem_alg": kem_alg,
+                "session_hash": session_hash,
+            },
+            [initiator_id, responder_id],
+        )
 
-        broadcast_security_monitor({
-            'type': 'HANDSHAKE_COMPLETED',
-            'initiator_id': initiator_id,
-            'responder_id': responder_id,
-            'mode': f"{mode} (Level {nist_level} - {kem_alg})" if mode in ['PQC', 'Hybrid'] else mode,
-            'nist_level': nist_level,
-            'kem_alg': kem_alg,
-            'session_hash': session_hash
+        emit_to_user(initiator_id, "handshake_established", {
+            "peer_id": responder_id,
+            "peer_username": responder.username,
+            "mode": mode,
+            "nist_level": nist_level,
+            "kem_alg": kem_alg,
+            "hash": session_hash,
         })
-
-        # Emit to initiator
-        emit_to_user(initiator_id, 'handshake_established', {
-            'peer_id': responder_id,
-            'peer_username': responder.username,
-            'mode': mode,
-            'nist_level': nist_level,
-            'kem_alg': kem_alg,
-            'hash': session_hash
+        emit_to_user(responder_id, "handshake_established", {
+            "peer_id": initiator_id,
+            "peer_username": initiator.username,
+            "mode": mode,
+            "nist_level": nist_level,
+            "kem_alg": kem_alg,
+            "hash": session_hash,
         })
+    except Exception as exc:
+        err_msg = f"Handshake acceptance failed: {exc}"
+        emit_to_user(initiator_id, "handshake_failed", {"error": err_msg})
+        emit_to_user(responder_id, "handshake_failed", {"error": err_msg})
 
-        # Emit to responder
-        emit_to_user(responder_id, 'handshake_established', {
-            'peer_id': initiator_id,
-            'peer_username': initiator.username,
-            'mode': mode,
-            'nist_level': nist_level,
-            'kem_alg': kem_alg,
-            'hash': session_hash
-        })
 
-    except Exception as e:
-        err_msg = f'Handshake acceptance failed: {str(e)}'
-        emit_to_user(initiator_id, 'handshake_failed', {'error': err_msg})
-        emit_to_user(responder_id, 'handshake_failed', {'error': err_msg})
-
-@socketio.on('decline_handshake')
+@socketio.on("decline_handshake")
 def handle_decline_handshake(data):
-    """Responder declines handshake request."""
-    responder_id = resolve_user_id(data, getattr(request, 'sid', None))
+    responder_id = resolve_user_id(data, getattr(request, "sid", None))
     if not responder_id:
         return
-    initiator_id = int(data.get('initiator_id'))
+    initiator_id = safe_int((data or {}).get("initiator_id"))
+    if not initiator_id:
+        return
     pending_handshakes.pop((initiator_id, responder_id), None)
-    
     responder = db.session.get(User, responder_id)
-    responder_name = responder.username if responder else f"User #{responder_id}"
-    
-    emit_to_user(initiator_id, 'handshake_declined', {
-        'peer_id': responder_id,
-        'peer_username': responder_name
+    emit_to_user(initiator_id, "handshake_declined", {
+        "peer_id": responder_id,
+        "peer_username": responder.username if responder else f"User #{responder_id}",
     })
 
-@socketio.on('check_session_status')
+
+@socketio.on("check_session_status")
 def handle_check_session_status(data):
-    """Allows client to check if active session key exists for a peer."""
-    user_id = resolve_user_id(data, getattr(request, 'sid', None))
+    user_id = resolve_user_id(data, getattr(request, "sid", None))
     if not user_id:
         return
-    peer_id = int(data.get('peer_id', 0))
+    peer_id = safe_int((data or {}).get("peer_id"), 0)
     session_key = active_session_keys.get((user_id, peer_id)) or active_session_keys.get((peer_id, user_id))
-    
+    ratchet_epoch = 1
+    if not session_key:
+        persisted_root, persisted_hist, p_epoch, _ = load_persisted_session_key(user_id, peer_id)
+        if persisted_root:
+            session_key = persisted_root
+            ratchet_epoch = p_epoch
+            active_session_keys[(user_id, peer_id)] = persisted_root
+            active_session_keys[(peer_id, user_id)] = persisted_root
+            session_key_history[(user_id, peer_id)] = persisted_hist
+
     if session_key:
-        from hashlib import sha256
-        session_hash = sha256(session_key).hexdigest()
+        session_hash = hashlib.sha256(session_key).hexdigest()
         last_key = UserSessionKey.query.filter(
             db.or_(
                 db.and_(UserSessionKey.user_id == user_id, UserSessionKey.session_peer_id == peer_id),
-                db.and_(UserSessionKey.user_id == peer_id, UserSessionKey.session_peer_id == user_id)
+                db.and_(UserSessionKey.user_id == peer_id, UserSessionKey.session_peer_id == user_id),
             )
         ).order_by(UserSessionKey.created_at.desc()).first()
-        
-        mode = last_key.mode if last_key else 'Hybrid'
-        emit('session_status', {
-            'peer_id': peer_id,
-            'secured': True,
-            'hash': session_hash,
-            'mode': mode
+        emit("session_status", {
+            "peer_id": peer_id,
+            "secured": True,
+            "hash": session_hash,
+            "ratchet_epoch": ratchet_epoch,
+            "mode": last_key.mode if last_key else "Hybrid",
         })
     else:
-        emit('session_status', {
-            'peer_id': peer_id,
-            'secured': False
-        })
+        emit("session_status", {"peer_id": peer_id, "secured": False, "rekey_required": True})
 
-@socketio.on('respond_handshake')
-def handle_respond_handshake(data):
-    responder_id = resolve_user_id(data, getattr(request, 'sid', None))
-    if not responder_id:
-        return
-        
-    initiator_id = int(data.get('initiator_id'))
-    mode = data.get('mode')
-    ephemeral_pub = data.get('ephemeral_pub') or {}
-    
-    nist_level = int(data.get('nist_level') or ephemeral_pub.get('nist_level') or 3)
-    kem_alg = data.get('kem_alg') or ephemeral_pub.get('kem_alg') or ("ML-KEM-512" if nist_level == 1 else ("ML-KEM-1024" if nist_level == 5 else "ML-KEM-768"))
-    
-    responder = db.session.get(User, responder_id)
-    if not responder:
-        return
-        
-    try:
-        session_key = os.urandom(32)
-        ciphertexts = {}
-        
-        if mode == 'Classical':
-            initiator_rsa_pub = ephemeral_pub['rsa'].encode('utf-8')
-            from cryptography.hazmat.primitives.asymmetric import padding
-            from cryptography.hazmat.primitives import hashes, serialization
-            pub_key = serialization.load_pem_public_key(initiator_rsa_pub)
-            rsa_cipher = pub_key.encrypt(session_key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
-            ciphertexts['rsa'] = base64.b64encode(rsa_cipher).decode('utf-8')
-            sig = rsa_sign(responder.rsa_private_pem.encode('utf-8'), rsa_cipher)
-            sig_type = 'RSA'
-            
-        elif mode == 'Modern Classical':
-            initiator_x_pub = base64.b64decode(ephemeral_pub['x25519'])
-            my_x_priv, my_x_pub = generate_x25519_keypair()
-            ciphertexts['x25519_pub'] = base64.b64encode(my_x_pub).decode('utf-8')
-            dh_secret = x25519_exchange(my_x_priv, initiator_x_pub)
-            session_key = derive_hkdf_key(dh_secret, length=32, info=b"pqc-modern-chat-key")
-            sig = rsa_sign(responder.rsa_private_pem.encode('utf-8'), my_x_pub)
-            sig_type = 'RSA'
-            
-        elif mode == 'PQC':
-            initiator_kem_pub = base64.b64decode(ephemeral_pub['kem'])
-            kem_cipher, kem_secret = pqc_kem_encapsulate(initiator_kem_pub, alg=kem_alg)
-            session_key = derive_hkdf_key(kem_secret, length=32, info=b"pqc-kem-chat-key")
-            ciphertexts['kem'] = base64.b64encode(kem_cipher).decode('utf-8')
-            responder_mldsa_priv = base64.b64decode(responder.mldsa_private_b64)
-            sig = pqc_sig_sign(responder_mldsa_priv, kem_cipher)
-            sig_type = 'ML-DSA'
-            
-        elif mode == 'Hybrid':
-            initiator_x_pub = base64.b64decode(ephemeral_pub['x25519'])
-            initiator_kem_pub = base64.b64decode(ephemeral_pub['kem'])
-            
-            my_x_priv, my_x_pub = generate_x25519_keypair()
-            kem_cipher, kem_secret = pqc_kem_encapsulate(initiator_kem_pub, alg=kem_alg)
-            dh_secret = x25519_exchange(my_x_priv, initiator_x_pub)
-            
-            session_key = derive_hkdf_key(dh_secret + kem_secret, length=32, info=b"pqc-secure-platform-hybrid-v1")
-            ciphertexts['x25519_pub'] = base64.b64encode(my_x_pub).decode('utf-8')
-            ciphertexts['kem'] = base64.b64encode(kem_cipher).decode('utf-8')
-            
-            sig_data = my_x_pub + kem_cipher
-            responder_mldsa_priv = base64.b64decode(responder.mldsa_private_b64)
-            sig = pqc_sig_sign(responder_mldsa_priv, sig_data)
-            sig_type = 'ML-DSA'
-            
-        active_session_keys[(responder_id, initiator_id)] = session_key
-        session_sequences[(responder_id, initiator_id)] = set()
-        
-        emit_to_user(initiator_id, 'handshake_responded', {
-            'responder_id': responder_id,
-            'ciphertexts': ciphertexts,
-            'signature': base64.b64encode(sig).decode('utf-8'),
-            'signature_type': sig_type,
-            'mode': mode,
-            'nist_level': nist_level,
-            'kem_alg': kem_alg
-        })
-        
-    except Exception as e:
-        emit_to_user(initiator_id, 'error', {'message': f'Handshake response failed: {str(e)}'})
 
-@socketio.on('complete_handshake')
-def handle_complete_handshake(data):
-    initiator_id = resolve_user_id(data, getattr(request, 'sid', None))
-    if not initiator_id:
-        return
-        
-    responder_id = int(data.get('peer_id'))
-    ciphertexts = data.get('ciphertexts')
-    signature = base64.b64decode(data.get('signature'))
-    signature_type = data.get('signature_type')
-    mode = data.get('mode')
-    
-    responder = db.session.get(User, responder_id)
-    if not responder:
-        return
-        
-    try:
-        # Verify Signature
-        verified = False
-        if signature_type == 'RSA':
-            sig_data = base64.b64decode(ciphertexts.get('rsa', ciphertexts.get('x25519_pub', '')))
-            verified = rsa_verify(responder.rsa_public_pem.encode('utf-8'), sig_data, signature)
-        elif signature_type == 'ML-DSA':
-            if mode == 'PQC':
-                sig_data = base64.b64decode(ciphertexts['kem'])
-            else: # Hybrid
-                sig_data = base64.b64decode(ciphertexts['x25519_pub']) + base64.b64decode(ciphertexts['kem'])
-            responder_mldsa_pub = base64.b64decode(responder.mldsa_public_b64)
-            verified = pqc_sig_verify(responder_mldsa_pub, sig_data, signature)
-            
-        if not verified:
-            emit_to_user(initiator_id, 'handshake_failed', {'error': 'Identity signature verification failed! Possible MITM attack.'})
-            return
-            
-        ephemeral = ephemeral_keys.get((initiator_id, responder_id))
-        if not ephemeral:
-            emit_to_user(initiator_id, 'handshake_failed', {'error': 'Ephemeral session key material missing.'})
-            return
-            
-        kem_alg = ephemeral.get('kem_alg', 'ML-KEM-768')
-        nist_level = ephemeral.get('nist_level', 3)
-        session_key = None
-        if mode == 'Classical':
-            rsa_cipher = base64.b64decode(ciphertexts['rsa'])
-            session_key = rsa_decrypt_session_key(ephemeral['rsa'], rsa_cipher)
-        elif mode == 'Modern Classical':
-            resp_x_pub = base64.b64decode(ciphertexts['x25519_pub'])
-            dh_secret = x25519_exchange(ephemeral['x25519'], resp_x_pub)
-            session_key = derive_hkdf_key(dh_secret, length=32, info=b"pqc-modern-chat-key")
-        elif mode == 'PQC':
-            kem_cipher = base64.b64decode(ciphertexts['kem'])
-            kem_secret = pqc_kem_decapsulate(kem_cipher, ephemeral['kem'], alg=kem_alg)
-            session_key = derive_hkdf_key(kem_secret, length=32, info=b"pqc-kem-chat-key")
-        elif mode == 'Hybrid':
-            resp_x_pub = base64.b64decode(ciphertexts['x25519_pub'])
-            kem_cipher = base64.b64decode(ciphertexts['kem'])
-            dh_secret = x25519_exchange(ephemeral['x25519'], resp_x_pub)
-            kem_secret = pqc_kem_decapsulate(kem_cipher, ephemeral['kem'], alg=kem_alg)
-            session_key = derive_hkdf_key(dh_secret + kem_secret, length=32, info=b"pqc-secure-platform-hybrid-v1")
-            
-        active_session_keys[(initiator_id, responder_id)] = session_key
-        session_sequences[(initiator_id, responder_id)] = set()
-        ephemeral_keys.pop((initiator_id, responder_id), None)
-        
-        from hashlib import sha256
-        session_hash = sha256(session_key).hexdigest()
-        
-        db_session = UserSessionKey(
-            user_id=initiator_id,
-            session_peer_id=responder_id,
-            mode=f"{mode} (Level {nist_level})" if mode in ['PQC', 'Hybrid'] else mode,
-            shared_secret_hash=session_hash
-        )
-        db.session.add(db_session)
-        db.session.commit()
-        
-        broadcast_security_monitor({
-            'type': 'HANDSHAKE_COMPLETED',
-            'initiator_id': initiator_id,
-            'responder_id': responder_id,
-            'mode': f"{mode} (Level {nist_level} - {kem_alg})" if mode in ['PQC', 'Hybrid'] else mode,
-            'nist_level': nist_level,
-            'kem_alg': kem_alg,
-            'session_hash': session_hash
-        })
-        
-        emit_to_user(initiator_id, 'handshake_established', {'peer_id': responder_id, 'mode': mode, 'nist_level': nist_level, 'kem_alg': kem_alg, 'hash': session_hash})
-        emit_to_user(responder_id, 'handshake_established', {'peer_id': initiator_id, 'mode': mode, 'nist_level': nist_level, 'kem_alg': kem_alg, 'hash': session_hash})
-        
-    except Exception as e:
-        emit_to_user(initiator_id, 'handshake_failed', {'error': f'Handshake completion failed: {str(e)}'})
-
-@socketio.on('send_message')
+@socketio.on("send_message")
 def handle_send_message(data):
-    sender_id = resolve_user_id(data, getattr(request, 'sid', None))
+    sender_id = resolve_user_id(data, getattr(request, "sid", None))
     if not sender_id:
         return
-        
-    receiver_id = int(data.get('peer_id'))
-    encrypted_payload = data.get('encrypted_payload')
-    iv = data.get('iv')
-    auth_tag = data.get('auth_tag')
-    signature = base64.b64decode(data.get('signature'))
-    signature_type = data.get('signature_type')
-    sequence_number = int(data.get('sequence_number'))
-    mode = data.get('mode', 'Hybrid')
-    
-    tamper = data.get('tamper', False)
-    replay = data.get('replay', False)
-    
+
+    receiver_id = safe_int((data or {}).get("peer_id"))
+    sequence_number = safe_int((data or {}).get("sequence_number"))
+    if not receiver_id or sequence_number is None or sequence_number <= 0:
+        emit("error", {"message": "Invalid message parameters."})
+        return
+
+    encrypted_payload = (data or {}).get("encrypted_payload", "")
+    iv = (data or {}).get("iv", "")
+    auth_tag = (data or {}).get("auth_tag", "")
+    signature_b64 = (data or {}).get("signature", "")
+    signature_type = str((data or {}).get("signature_type", "ML-DSA"))
+    mode = str((data or {}).get("mode", "Hybrid"))
+    is_e2ee = bool((data or {}).get("is_e2ee", False))
+    tamper = bool((data or {}).get("tamper", False))
+    replay = bool((data or {}).get("replay", False))
+
     sender = db.session.get(User, sender_id)
     if not sender:
         return
-        
-    # Check if receiver has blocked sender
+
     block_pref = UserChatPreference.query.filter_by(user_id=receiver_id, peer_id=sender_id, is_blocked=True).first()
     if block_pref:
-        broadcast_security_monitor({'type': 'MESSAGE_BLOCKED_BY_USER', 'sender': sender.username, 'receiver_id': receiver_id, 'status': 'BLOCKED'})
-        emit_to_user(sender_id, 'attack_detected', {'attack_type': 'Message Blocked', 'details': 'Message rejected: You have been blocked by this user.'})
+        emit_to_user(sender_id, "attack_detected", {
+            "attack_type": "Message Blocked",
+            "details": "Message rejected: You have been blocked by this user.",
+        })
         return
-        
+
+    replay_scope = f"dm:{sender_id}:{receiver_id}"
+    # Check sliding replay window BEFORE verification, but DO NOT record seq until sig & GCM pass!
+    if (not SlidingReplayWindow.is_acceptable(replay_scope, sequence_number)) or replay:
+        record_security_anomaly(getattr(request, "remote_addr", None), "replay", weight=3)
+        attack_counters["tested"] += 1
+        attack_counters["blocked"] += 1
+        broadcast_security_monitor({"type": "ATTACK_REPLAY", "status": "BLOCKED", "seq": sequence_number}, [sender_id, receiver_id])
+        emit_to_user(receiver_id, "attack_detected", {"attack_type": "Replay Attack", "details": f"Duplicate sequence number #{sequence_number} rejected."})
+        emit_to_user(sender_id, "attack_detected", {"attack_type": "Replay Attack", "details": f"Replayed packet seq #{sequence_number} blocked."})
+        record_audit_event(
+            user_id=sender_id,
+            action="Replay Attack Blocked",
+            algorithm="AES-256-GCM",
+            mode=mode,
+            result="BLOCKED",
+            risk_level="CRITICAL",
+            details=f"Duplicate sequence #{sequence_number} from {sender.username} rejected.",
+            ip_address=getattr(request, "remote_addr", "N/A"),
+        )
+        return
+
+    # Zero-Knowledge Client-Side E2EE relay path (server never inspects or decrypts plaintext)
+    if is_e2ee:
+        SlidingReplayWindow.record_valid(replay_scope, sequence_number)
+        db_msg = Message(
+            sender_id=sender_id,
+            receiver_id=receiver_id,
+            encrypted_payload=encrypted_payload,
+            iv=iv,
+            auth_tag=auth_tag,
+            signature=signature_b64,
+            signature_type=signature_type,
+            mode=f"{mode}-E2EE",
+            sequence_number=sequence_number,
+            is_e2ee=True,
+        )
+        db.session.add(db_msg)
+        db.session.commit()
+        payload = {
+            "id": db_msg.id,
+            "sender_id": sender_id,
+            "sender_username": sender.username,
+            "encrypted_payload": encrypted_payload,
+            "iv": iv,
+            "auth_tag": auth_tag,
+            "signature": signature_b64,
+            "signature_type": signature_type,
+            "mode": db_msg.mode,
+            "sequence_number": sequence_number,
+            "is_e2ee": True,
+            "timestamp": db_msg.timestamp.isoformat(),
+        }
+        emit_to_user(receiver_id, "receive_message", payload)
+        emit_to_user(sender_id, "message_sent", payload)
+        return
+
     session_key = active_session_keys.get((sender_id, receiver_id)) or active_session_keys.get((receiver_id, sender_id))
     if not session_key:
-        emit('error', {'message': 'No active session key established. Please run handshake first.'})
+        persisted_root, persisted_hist, _, _ = load_persisted_session_key(sender_id, receiver_id)
+        if persisted_root:
+            session_key = persisted_root
+            active_session_keys[(sender_id, receiver_id)] = persisted_root
+            active_session_keys[(receiver_id, sender_id)] = persisted_root
+            session_key_history[(sender_id, receiver_id)] = persisted_hist
+    if not session_key:
+        emit("error", {"message": "No active session key established. Please run handshake first."})
         return
-        
+
     try:
-        # Replay Attack Check
-        recv_seqs = session_sequences.setdefault((receiver_id, sender_id), set())
-        if sequence_number in recv_seqs or replay:
-            broadcast_security_monitor({'type': 'ATTACK_REPLAY', 'status': 'BLOCKED', 'seq': sequence_number})
-            emit_to_user(receiver_id, 'attack_detected', {'attack_type': 'Replay Attack', 'details': f"Duplicate sequence number #{sequence_number} detected and blocked."})
-            emit_to_user(sender_id, 'attack_detected', {'attack_type': 'Replay Attack', 'details': f"Replayed packet with seq #{sequence_number} rejected by peer."})
-            # Audit log: Replay attack blocked
-            try:
-                audit = AuditLog(
-                    user_id=sender_id,
-                    action='Replay Attack Blocked',
-                    algorithm='AES-256-GCM',
-                    mode=mode,
-                    result='BLOCKED',
-                    risk_level='CRITICAL',
-                    details=f"Duplicate sequence #{sequence_number} from {sender.username} rejected.",
-                    ip_address=getattr(request, 'remote_addr', 'N/A')
-                )
-                db.session.add(audit)
-                db.session.commit()
-            except Exception:
-                pass
-            return
-            
-        recv_seqs.add(sequence_number)
-        
-        # Tamper Check
+        signature = base64.b64decode(signature_b64)
+
         modified_payload = encrypted_payload
         if tamper:
             raw_p = bytearray(base64.b64decode(encrypted_payload))
-            if raw_p: raw_p[0] ^= 0xFF
-            modified_payload = base64.b64encode(raw_p).decode('utf-8')
-            
-        # Signature Verification
-        ciphertext_bytes = base64.b64decode(modified_payload)
-        if signature_type == 'RSA':
-            sig_verified = rsa_verify(sender.rsa_public_pem.encode('utf-8'), ciphertext_bytes, signature)
+            if raw_p:
+                raw_p[0] ^= 0xFF
+            modified_payload = base64.b64encode(raw_p).decode("utf-8")
+
+        assoc_data = f"{mode}-{sequence_number}".encode("utf-8")
+        ct_bytes = base64.b64decode(modified_payload)
+        iv_bytes = base64.b64decode(iv)
+        tag_bytes = base64.b64decode(auth_tag)
+        sig_input = assoc_data + ct_bytes + iv_bytes + tag_bytes
+
+        sender_mldsa_pub = base64.b64decode(sender.mldsa_public_b64)
+        mldsa_alg = detect_mldsa_alg(sender_mldsa_pub)
+
+        if signature_type == "RSA":
+            sig_verified = rsa_verify(sender.rsa_public_pem.encode("utf-8"), sig_input, signature)
+        elif signature_type == "COMPOSITE":
+            sig_verified = composite_verify(
+                sig_input,
+                signature,
+                sender_mldsa_pub,
+                ecdsa_p384_pub_pem=sender.ecdsa_public_pem.encode("utf-8") if sender.ecdsa_public_pem else None,
+                require_ecdsa=bool(sender.ecdsa_public_pem),
+            )
         else:
-            sender_mldsa_pub = base64.b64decode(sender.mldsa_public_b64)
-            sig_verified = pqc_sig_verify(sender_mldsa_pub, ciphertext_bytes, signature)
-            
+            sig_verified = pqc_sig_verify(sender_mldsa_pub, sig_input, signature, alg=mldsa_alg)
+
         if not sig_verified:
-            broadcast_security_monitor({'type': 'ATTACK_TAMPER_SIG', 'status': 'BLOCKED'})
-            emit_to_user(receiver_id, 'attack_detected', {'attack_type': 'Tampered Payload (Signature Mismatch)', 'details': 'Ciphertext signature verification failed. Message rejected.'})
-            emit_to_user(sender_id, 'attack_detected', {'attack_type': 'Tampered Payload (Signature Mismatch)', 'details': 'Tampered payload rejected by peer signature check.'})
-            # Audit log: Signature tamper attack
-            try:
-                audit = AuditLog(
-                    user_id=sender_id,
-                    action='Tamper Attack Blocked (Signature)',
-                    algorithm=signature_type,
-                    mode=mode,
-                    result='BLOCKED',
-                    risk_level='CRITICAL',
-                    details=f"Message from {sender.username} failed signature verification. Possible MITM attack.",
-                    ip_address=getattr(request, 'remote_addr', 'N/A')
-                )
-                db.session.add(audit)
-                db.session.commit()
-            except Exception:
-                pass
+            record_security_anomaly(getattr(request, "remote_addr", None), "sig_tamper", weight=4)
+            attack_counters["tested"] += 1
+            attack_counters["blocked"] += 1
+            broadcast_security_monitor({"type": "ATTACK_TAMPER_SIG", "status": "BLOCKED"}, [sender_id, receiver_id])
+            emit_to_user(receiver_id, "attack_detected", {"attack_type": "Tampered Payload (Signature Mismatch)", "details": "Ciphertext signature verification failed."})
+            emit_to_user(sender_id, "attack_detected", {"attack_type": "Tampered Payload (Signature Mismatch)", "details": "Tampered payload rejected by peer signature check."})
+            record_audit_event(
+                user_id=sender_id,
+                action="Tamper Attack Blocked (Signature)",
+                algorithm=signature_type,
+                mode=mode,
+                result="BLOCKED",
+                risk_level="CRITICAL",
+                details=f"Message from {sender.username} failed {signature_type} verification.",
+                ip_address=getattr(request, "remote_addr", "N/A"),
+            )
             return
-            
-        # GCM Decryption
-        assoc_data = f"{mode}-{sequence_number}".encode('utf-8')
+
+        per_msg_key = derive_per_message_key(session_key, mode, sequence_number)
         try:
-            decrypted_raw = decrypt_aes_gcm(session_key, modified_payload, iv, auth_tag, assoc_data)
-            plaintext_str = decrypted_raw.decode('utf-8')
-        except Exception as e:
-            broadcast_security_monitor({'type': 'ATTACK_TAMPER_GCM', 'status': 'BLOCKED'})
-            emit_to_user(receiver_id, 'attack_detected', {'attack_type': 'Tampered Payload (GCM Tag Mismatch)', 'details': f'AES-GCM authentication tag verification failed.'})
-            emit_to_user(sender_id, 'attack_detected', {'attack_type': 'Tampered Payload (GCM Tag Mismatch)', 'details': 'Tampered payload rejected by AES-GCM tag verification.'})
-            # Audit log: GCM tamper attack
-            try:
-                audit = AuditLog(
-                    user_id=sender_id,
-                    action='Tamper Attack Blocked (GCM Tag)',
-                    algorithm='AES-256-GCM',
-                    mode=mode,
-                    result='BLOCKED',
-                    risk_level='CRITICAL',
-                    details=f"AES-GCM authentication tag mismatch for message from {sender.username}. Ciphertext was modified.",
-                    ip_address=getattr(request, 'remote_addr', 'N/A')
-                )
-                db.session.add(audit)
-                db.session.commit()
-            except Exception:
-                pass
+            decrypted_raw = decrypt_aes_gcm(per_msg_key, modified_payload, iv, auth_tag, assoc_data)
+            plaintext_str = decrypted_raw.decode("utf-8")
+        except Exception:
+            record_security_anomaly(getattr(request, "remote_addr", None), "gcm_tamper", weight=4)
+            attack_counters["tested"] += 1
+            attack_counters["blocked"] += 1
+            broadcast_security_monitor({"type": "ATTACK_TAMPER_GCM", "status": "BLOCKED"}, [sender_id, receiver_id])
+            emit_to_user(receiver_id, "attack_detected", {"attack_type": "Tampered Payload (GCM Tag Mismatch)", "details": "AES-GCM authentication tag verification failed."})
+            emit_to_user(sender_id, "attack_detected", {"attack_type": "Tampered Payload (GCM Tag Mismatch)", "details": "Tampered payload rejected by AES-GCM tag verification."})
+            record_audit_event(
+                user_id=sender_id,
+                action="Tamper Attack Blocked (GCM Tag)",
+                algorithm="AES-256-GCM",
+                mode=mode,
+                result="BLOCKED",
+                risk_level="CRITICAL",
+                details=f"AES-GCM authentication tag mismatch for message from {sender.username}.",
+                ip_address=getattr(request, "remote_addr", "N/A"),
+            )
             return
-            
-        # Check disappearing messages setting
+
+        # Commit verified sequence to sliding replay bitmap ONLY after signature AND AEAD GCM verify pass
+        SlidingReplayWindow.record_valid(replay_scope, sequence_number)
+        _, next_epoch = _advance_pq_ratchet_if_due(sender_id, receiver_id, session_key, sequence_number, mode)
+
         pref = UserChatPreference.query.filter(
             db.or_(
                 db.and_(UserChatPreference.user_id == sender_id, UserChatPreference.peer_id == receiver_id),
-                db.and_(UserChatPreference.user_id == receiver_id, UserChatPreference.peer_id == sender_id)
+                db.and_(UserChatPreference.user_id == receiver_id, UserChatPreference.peer_id == sender_id),
             )
         ).first()
         expires_at = None
         if pref and pref.disappearing_days and pref.disappearing_days > 0:
-            expires_at = datetime.utcnow() + timedelta(days=pref.disappearing_days)
-            
+            expires_at = datetime.utcnow() + timedelta(days=float(pref.disappearing_days))
+
         db_msg = Message(
             sender_id=sender_id,
             receiver_id=receiver_id,
             encrypted_payload=modified_payload,
             iv=iv,
             auth_tag=auth_tag,
-            signature=base64.b64encode(signature).decode('utf-8'),
+            signature=signature_b64,
             signature_type=signature_type,
             mode=mode,
             sequence_number=sequence_number,
-            expires_at=expires_at
+            ratchet_epoch=next_epoch,
+            expires_at=expires_at,
         )
         db.session.add(db_msg)
         db.session.commit()
-        
-        # Record packet telemetry
+
+        # Store ONLY ciphertext & crypto metadata in packet telemetry (zero plaintext exposure)
         packet_info = {
-            'packet_id': len(captured_packets_buffer) + 1,
-            'timestamp': db_msg.timestamp.isoformat(),
-            'sender_id': sender_id,
-            'sender_username': sender.username,
-            'receiver_id': receiver_id,
-            'mode': mode,
-            'protocol': 'Socket.IO / PQC Encrypted',
-            'payload_length': len(modified_payload),
-            'plaintext_content': plaintext_str,
-            'full_ciphertext': modified_payload,
-            'ciphertext_preview': modified_payload[:32] + '...',
-            'nonce': iv,
-            'auth_tag': auth_tag,
-            'signature': base64.b64encode(signature).decode('utf-8'),
-            'signature_type': signature_type,
-            'sequence_number': sequence_number,
-            'kem_algorithm': 'ML-KEM-768 (NIST FIPS 203) + X25519' if 'Hybrid' in mode else ('ML-KEM-768 (NIST FIPS 203)' if 'PQC' in mode else 'RSA-2048' if 'Classical' in mode else 'X25519 (ECDH)'),
-            'bulk_cipher': 'AES-256-GCM (NIST SP 800-38D Authenticated Encryption)',
-            'sig_algorithm': f"{signature_type} (NIST FIPS 204 Module-Lattice)" if signature_type == 'ML-DSA' else signature_type,
-            'is_unencrypted': False
+            "packet_id": len(captured_packets_buffer) + 1,
+            "timestamp": db_msg.timestamp.isoformat(),
+            "sender_id": sender_id,
+            "sender_username": sender.username,
+            "receiver_id": receiver_id,
+            "mode": mode,
+            "protocol": "Socket.IO / PQC Encrypted",
+            "payload_length": len(modified_payload),
+            "full_ciphertext": modified_payload,
+            "ciphertext_preview": modified_payload[:32] + "...",
+            "nonce": iv,
+            "auth_tag": auth_tag,
+            "signature": signature_b64,
+            "signature_type": signature_type,
+            "sequence_number": sequence_number,
+            "kem_algorithm": "ML-KEM-1024 + X25519 + P-384" if "Hybrid" in mode else "ML-KEM",
+            "bulk_cipher": "AES-256-GCM (Per-Message HKDF Key)",
+            "sig_algorithm": f"{signature_type} (NIST FIPS 204)",
+            "is_unencrypted": False,
         }
         record_captured_packet(packet_info)
-        
-        broadcast_security_monitor({
-            'type': 'MESSAGE_TRANSMITTED',
-            'sender': sender.username,
-            'receiver_id': receiver_id,
-            'mode': mode,
-            'seq': sequence_number,
-            'status': 'SUCCESS',
-            'packet_id': packet_info['packet_id']
-        })
-        
+
         payload_data = {
-            'id': db_msg.id,
-            'sender_id': sender_id,
-            'sender_username': sender.username,
-            'encrypted_payload': modified_payload,
-            'iv': iv,
-            'auth_tag': auth_tag,
-            'signature': base64.b64encode(signature).decode('utf-8'),
-            'signature_type': signature_type,
-            'mode': mode,
-            'sequence_number': sequence_number,
-            'timestamp': db_msg.timestamp.isoformat(),
-            'expires_at': db_msg.expires_at.isoformat() if db_msg.expires_at else None,
-            'decrypted_content': plaintext_str
+            "id": db_msg.id,
+            "sender_id": sender_id,
+            "sender_username": sender.username,
+            "encrypted_payload": modified_payload,
+            "iv": iv,
+            "auth_tag": auth_tag,
+            "signature": signature_b64,
+            "signature_type": signature_type,
+            "mode": mode,
+            "sequence_number": sequence_number,
+            "timestamp": db_msg.timestamp.isoformat(),
+            "expires_at": db_msg.expires_at.isoformat() if db_msg.expires_at else None,
+            "decrypted_content": plaintext_str,
         }
-        
-        emit_to_user(receiver_id, 'receive_message', payload_data)
-        emit_to_user(sender_id, 'message_sent', payload_data)
+        emit_to_user(receiver_id, "receive_message", payload_data)
+        emit_to_user(sender_id, "message_sent", payload_data)
 
-        # Audit log: Successful encrypted message delivery
-        try:
-            audit = AuditLog(
-                user_id=sender_id,
-                action='Encrypted Message Sent',
-                algorithm=f"AES-256-GCM + {signature_type}",
-                mode=mode,
-                result='SUCCESS',
-                risk_level='LOW',
-                details=f"{sender.username} → User#{receiver_id} | Seq #{sequence_number} | Signature: {signature_type}",
-                ip_address=getattr(request, 'remote_addr', 'N/A')
-            )
-            db.session.add(audit)
-            db.session.commit()
-        except Exception:
-            pass
-        
-    except Exception as e:
-        emit('error', {'message': f'Message processing failed: {str(e)}'})
+        record_audit_event(
+            user_id=sender_id,
+            action="Encrypted Message Sent",
+            algorithm=f"AES-256-GCM + {signature_type}",
+            mode=mode,
+            result="SUCCESS",
+            risk_level="LOW",
+            details=f"{sender.username} → User#{receiver_id} | Seq #{sequence_number}",
+            ip_address=getattr(request, "remote_addr", "N/A"),
+        )
+    except Exception as exc:
+        emit("error", {"message": f"Message processing failed: {exc}"})
 
-@socketio.on('send_unencrypted_message')
-def handle_send_unencrypted_message(data):
-    """Handler for intentionally unencrypted test channel message baseline."""
-    sender_id = resolve_user_id(data, getattr(request, 'sid', None))
-    if not sender_id:
-        return
-        
-    receiver_id = int(data.get('peer_id', 0))
-    plaintext_msg = data.get('message', '').strip()
-    sender = db.session.get(User, sender_id)
-    sender_username = sender.username if sender else 'User'
-    
-    import datetime
-    ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    
-    packet_info = {
-        'packet_id': len(captured_packets_buffer) + 1,
-        'timestamp': ts,
-        'sender_id': sender_id,
-        'sender_username': sender_username,
-        'receiver_id': receiver_id,
-        'mode': 'UNENCRYPTED TEST CHANNEL',
-        'protocol': 'Socket.IO / Plaintext HTTP Baseline',
-        'payload_length': len(plaintext_msg),
-        'plaintext_content': plaintext_msg,
-        'full_ciphertext': '[NO ENCRYPTION - WIRETAP EXPOSED PLAINTEXT]',
-        'ciphertext_preview': f"PLAINTEXT: '{plaintext_msg}'",
-        'nonce': 'NONE',
-        'auth_tag': 'NONE',
-        'signature': 'NONE',
-        'signature_type': 'NONE',
-        'sequence_number': 0,
-        'kem_algorithm': 'NONE (NO KEY EXCHANGE)',
-        'bulk_cipher': 'NONE (RAW PLAINTEXT LEAK)',
-        'sig_algorithm': 'NONE (NO SIGNATURE)',
-        'is_unencrypted': True
-    }
-    record_captured_packet(packet_info)
-    
-    payload = {
-        'sender_id': sender_id,
-        'sender_username': sender_username,
-        'message': plaintext_msg,
-        'mode': 'UNENCRYPTED TEST CHANNEL',
-        'timestamp': ts,
-        'is_unencrypted': True
-    }
-    
-    if receiver_id:
-        emit_to_user(receiver_id, 'receive_unencrypted_message', payload)
-    emit_to_user(sender_id, 'unencrypted_message_sent', payload)
 
-# GROUP CHAT & DELETION SOCKET EVENTS
-@socketio.on('create_group')
+@socketio.on("create_group")
 def handle_create_group(data):
-    admin_id = resolve_user_id(data, getattr(request, 'sid', None))
+    admin_id = resolve_user_id(data, getattr(request, "sid", None))
     if not admin_id:
         return
-    group_name = data.get('name', '').strip()
-    member_ids = data.get('members', [])
-    
+    group_name = str((data or {}).get("name", "")).strip()
+    member_ids = (data or {}).get("members", [])
     if not group_name:
-        emit('error', {'message': 'Group name is required.'})
+        emit("error", {"message": "Group name is required."})
         return
-        
-    group = GroupChat(name=group_name, admin_id=admin_id)
+
+    group_key = generate_file_encryption_key()
+    wrapped_key = get_custody_provider().wrap_secret(group_key, admin_id)
+    group = GroupChat(name=group_name[:100], admin_id=admin_id, group_key_wrapped=wrapped_key)
     db.session.add(group)
     db.session.flush()
-    
-    # Add admin & selected members
+
+    added_members = [admin_id]
     db.session.add(GroupMember(group_id=group.id, user_id=admin_id))
     for m_id in member_ids:
-        try:
-            m_id_int = int(m_id)
-            if m_id_int != admin_id:
-                if db.session.get(User, m_id_int):
-                    db.session.add(GroupMember(group_id=group.id, user_id=m_id_int))
-        except (ValueError, TypeError):
-            continue
-            
-    db.session.commit()
-    
-    # Automatically join room for admin
-    join_room(f"group_{group.id}")
-    
-    emit('group_created', group.to_dict(), broadcast=True)
+        m_id_int = safe_int(m_id)
+        if m_id_int and m_id_int != admin_id and db.session.get(User, m_id_int):
+            db.session.add(GroupMember(group_id=group.id, user_id=m_id_int))
+            added_members.append(m_id_int)
 
-@socketio.on('join_group')
+    db.session.commit()
+    join_room(f"group_{group.id}")
+
+    # Notify ONLY members of the new group (never global broadcast)
+    for uid in added_members:
+        emit_to_user(uid, "group_created", group.to_dict())
+
+
+@socketio.on("join_group")
 def handle_join_group(data):
-    user_id = resolve_user_id(data, getattr(request, 'sid', None))
+    """Strictly requires GroupMember membership before joining a group Socket.IO room."""
+    user_id = resolve_user_id(data, getattr(request, "sid", None))
     if not user_id:
         return
-    group_id = data.get('group_id')
-    if group_id:
-        room = f"group_{group_id}"
-        join_room(room)
+    group_id = safe_int((data or {}).get("group_id"))
+    if not group_id:
+        return
+    if not GroupMember.query.filter_by(group_id=group_id, user_id=user_id).first():
+        emit("error", {"message": "Access denied: You are not a member of this group."})
+        return
+    join_room(f"group_{group_id}")
 
-@socketio.on('send_group_message')
+
+@socketio.on("send_group_message")
 def handle_send_group_message(data):
-    sender_id = resolve_user_id(data, getattr(request, 'sid', None))
+    """Encrypts group messages with real per-message AES-256-GCM keys and ML-DSA/Composite signatures."""
+    sender_id = resolve_user_id(data, getattr(request, "sid", None))
     if not sender_id:
         return
-        
-    group_id = int(data.get('group_id'))
-    message_text = data.get('message', '').strip()
-    mode = data.get('mode', 'Hybrid')
-    sequence_number = int(data.get('sequence_number', 1))
-    
+
+    group_id = safe_int((data or {}).get("group_id"))
+    sequence_number = safe_int((data or {}).get("sequence_number"), 1)
+    message_text = str((data or {}).get("message", "")).strip()
+    mode = str((data or {}).get("mode", "Hybrid"))
+
+    if not group_id or not message_text:
+        return
+
     sender = db.session.get(User, sender_id)
     group = db.session.get(GroupChat, group_id)
-    if not sender or not group or not message_text:
+    if not sender or not group:
         return
-        
-    is_member = GroupMember.query.filter_by(group_id=group_id, user_id=sender_id).first()
-    if not is_member:
-        emit('error', {'message': 'You are not a member of this group.'})
+
+    if not GroupMember.query.filter_by(group_id=group_id, user_id=sender_id).first():
+        emit("error", {"message": "You are not a member of this group."})
         return
-        
+
+    grp_scope = f"grp:{group_id}:u{sender_id}"
+    if not SlidingReplayWindow.is_acceptable(grp_scope, sequence_number):
+        emit("attack_detected", {
+            "attack_type": "Group Replay Attack",
+            "details": f"Duplicate/stale group sequence #{sequence_number} rejected.",
+        })
+        return
+
     try:
-        raw_msg_bytes = message_text.encode('utf-8')
-        encoded_b64 = base64.b64encode(raw_msg_bytes).decode('utf-8')
-        iv_b64 = base64.b64encode(os.urandom(12)).decode('utf-8')
-        auth_tag_b64 = base64.b64encode(os.urandom(16)).decode('utf-8')
-        
-        if mode == 'Classical':
-            sig = rsa_sign(sender.rsa_private_pem.encode('utf-8'), raw_msg_bytes)
-            sig_type = 'RSA'
+        sender_privs = get_user_private_keys(sender)
+        group_key = get_or_create_group_key(group)
+        msg_key = derive_hkdf_key(
+            group_key,
+            length=32,
+            salt=int(sequence_number).to_bytes(8, "big", signed=False),
+            info=f"quant-group-{group_id}".encode("utf-8"),
+            hash_alg="sha512",
+        )
+        aad = f"group-{group_id}-{sender_id}-{sequence_number}".encode("utf-8")
+        ct_b64, iv_b64, tag_b64 = encrypt_aes_gcm(msg_key, message_text.encode("utf-8"), aad)
+
+        sig_input = aad + base64.b64decode(ct_b64) + base64.b64decode(iv_b64) + base64.b64decode(tag_b64)
+        sender_mldsa_pub = base64.b64decode(sender.mldsa_public_b64)
+        mldsa_alg = detect_mldsa_alg(sender_mldsa_pub)
+        if "ecdsa_priv" in sender_privs:
+            sig = composite_sign(sig_input, sender_privs["mldsa_priv"], sender_privs["ecdsa_priv"], mldsa_alg=mldsa_alg)
+            sig_type = "COMPOSITE"
         else:
-            sender_mldsa_priv = base64.b64decode(sender.mldsa_private_b64)
-            sig = pqc_sig_sign(sender_mldsa_priv, raw_msg_bytes)
-            sig_type = 'ML-DSA'
-            
-        sig_b64 = base64.b64encode(sig).decode('utf-8')
-        
-        # Check disappearing messages setting
-        pref = UserChatPreference.query.filter_by(group_id=group_id).first()
+            sig = pqc_sig_sign(sender_privs["mldsa_priv"], sig_input, alg=mldsa_alg)
+            sig_type = "ML-DSA"
+        sig_b64 = base64.b64encode(sig).decode("utf-8")
+
+        pref = UserChatPreference.query.filter_by(user_id=sender_id, group_id=group_id).first()
         expires_at = None
         if pref and pref.disappearing_days and pref.disappearing_days > 0:
-            expires_at = datetime.utcnow() + timedelta(days=pref.disappearing_days)
+            expires_at = datetime.utcnow() + timedelta(days=float(pref.disappearing_days))
 
         db_msg = Message(
             sender_id=sender_id,
             receiver_id=None,
             group_id=group_id,
-            encrypted_payload=encoded_b64,
+            encrypted_payload=ct_b64,
             iv=iv_b64,
-            auth_tag=auth_tag_b64,
+            auth_tag=tag_b64,
             signature=sig_b64,
             signature_type=sig_type,
-            mode=mode,
+            mode=f"{mode}-AES256GCM",
             sequence_number=sequence_number,
-            expires_at=expires_at
+            expires_at=expires_at,
         )
         db.session.add(db_msg)
         db.session.commit()
-        
-        packet_info = {
-            'packet_id': len(captured_packets_buffer) + 1,
-            'timestamp': db_msg.timestamp.isoformat(),
-            'sender_id': sender_id,
-            'sender_username': sender.username,
-            'receiver_id': None,
-            'group_id': group_id,
-            'mode': f"{mode} (Group)",
-            'protocol': 'Socket.IO / PQC Group Multi-Cast',
-            'payload_length': len(encoded_b64),
-            'plaintext_content': message_text,
-            'full_ciphertext': encoded_b64,
-            'ciphertext_preview': encoded_b64[:32] + '...',
-            'nonce': iv_b64,
-            'auth_tag': auth_tag_b64,
-            'signature': sig_b64,
-            'signature_type': sig_type,
-            'sequence_number': sequence_number,
-            'kem_algorithm': 'ML-KEM-768 Multi-Cast KEM',
-            'bulk_cipher': 'AES-256-GCM Group Stream',
-            'sig_algorithm': f"{sig_type} (NIST FIPS 204)",
-            'is_unencrypted': False
-        }
-        record_captured_packet(packet_info)
-        
-        broadcast_security_monitor({
-            'type': 'GROUP_MESSAGE_TRANSMITTED',
-            'sender': sender.username,
-            'group_id': group_id,
-            'group_name': group.name,
-            'mode': mode,
-            'seq': sequence_number,
-            'status': 'SUCCESS',
-            'packet_id': packet_info['packet_id']
-        })
-        
-        payload_data = {
-            'id': db_msg.id,
-            'sender_id': sender_id,
-            'sender_username': sender.username,
-            'group_id': group_id,
-            'encrypted_payload': encoded_b64,
-            'iv': iv_b64,
-            'auth_tag': auth_tag_b64,
-            'signature': sig_b64,
-            'signature_type': sig_type,
-            'mode': mode,
-            'sequence_number': sequence_number,
-            'timestamp': db_msg.timestamp.isoformat(),
-            'expires_at': db_msg.expires_at.isoformat() if db_msg.expires_at else None,
-            'decrypted_content': message_text
-        }
-        
-        emit('receive_group_message', payload_data, to=f"group_{group_id}")
-        
-    except Exception as e:
-        emit('error', {'message': f'Group message processing failed: {str(e)}'})
+        SlidingReplayWindow.record_valid(grp_scope, sequence_number)
 
-@socketio.on('delete_message')
+        # Broadcast CIPHERTEXT ONLY on Socket.IO transport (authenticated members decrypt via API)
+        payload_data = {
+            "id": db_msg.id,
+            "sender_id": sender_id,
+            "sender_username": sender.username,
+            "group_id": group_id,
+            "encrypted_payload": ct_b64,
+            "iv": iv_b64,
+            "auth_tag": tag_b64,
+            "signature": sig_b64,
+            "signature_type": sig_type,
+            "mode": db_msg.mode,
+            "sequence_number": sequence_number,
+            "timestamp": db_msg.timestamp.isoformat(),
+            "expires_at": db_msg.expires_at.isoformat() if db_msg.expires_at else None,
+        }
+        socketio.emit("receive_group_message", payload_data, to=f"group_{group_id}")
+    except Exception as exc:
+        emit("error", {"message": f"Group message processing failed: {exc}"})
+
+
+@socketio.on("delete_message")
 def handle_socket_delete_message(data):
-    current_user_id = resolve_user_id(data, getattr(request, 'sid', None))
+    current_user_id = resolve_user_id(data, getattr(request, "sid", None))
     if not current_user_id:
         return
-    message_id = data.get('message_id')
-    msg = db.session.get(Message, message_id)
+    message_id = safe_int((data or {}).get("message_id"))
+    msg = db.session.get(Message, message_id) if message_id else None
     if not msg:
         return
-        
+
+    is_sender = msg.sender_id == current_user_id
+    is_receiver = msg.receiver_id == current_user_id
+    is_group_admin = False
+    if msg.group_id:
+        group = db.session.get(GroupChat, msg.group_id)
+        is_group_admin = bool(group and group.admin_id == current_user_id)
+
+    if not (is_sender or is_receiver or is_group_admin):
+        return
+
+    unsend = bool((data or {}).get("unsend", False))
     receiver_id = msg.receiver_id
     group_id = msg.group_id
     sender_id = msg.sender_id
-    
-    can_delete = (sender_id == current_user_id) or (receiver_id == current_user_id)
-    if not can_delete and group_id:
-        group = db.session.get(GroupChat, group_id)
-        if group and group.admin_id == current_user_id:
-            can_delete = True
-            
-    if can_delete:
+
+    if (is_sender and unsend) or is_group_admin:
         db.session.delete(msg)
         db.session.commit()
         if group_id:
-            emit('message_deleted', {'message_id': message_id}, to=f"group_{group_id}")
+            socketio.emit("message_deleted", {"message_id": message_id}, to=f"group_{group_id}")
         else:
             if receiver_id:
-                emit_to_user(receiver_id, 'message_deleted', {'message_id': message_id})
-            emit_to_user(sender_id, 'message_deleted', {'message_id': message_id})
+                emit_to_user(receiver_id, "message_deleted", {"message_id": message_id})
+            emit_to_user(sender_id, "message_deleted", {"message_id": message_id})
+    else:
+        if is_sender:
+            msg.deleted_by_sender = True
+        if is_receiver:
+            msg.deleted_by_receiver = True
+        if msg.deleted_by_sender and msg.deleted_by_receiver:
+            db.session.delete(msg)
+        db.session.commit()
+        emit_to_user(current_user_id, "message_deleted", {"message_id": message_id})
 
-@socketio.on('screenshot_attempt')
+
+@socketio.on("screenshot_attempt")
 def handle_screenshot_attempt(data):
-    """Triggered when a client detects a screenshot or snip attempt in secure chat."""
-    sender_id = resolve_user_id(data, getattr(request, 'sid', None))
-    sender = db.session.get(User, sender_id) if sender_id else None
-    sender_username = sender.username if sender else session.get('username', 'User')
-    peer_id = data.get('peer_id')
-    group_id = data.get('group_id')
-    
-    # Broadcast to security telemetry
-    broadcast_security_monitor({
-        'type': 'SCREENSHOT_ATTEMPT_INTERCEPTED',
-        'user': sender_username,
-        'user_id': sender_id,
-        'peer_id': peer_id,
-        'group_id': group_id,
-        'status': 'INTERCEPTED',
-        'details': f"Screenshot attempt by '{sender_username}' intercepted via quantum privacy shield."
-    })
-    
-    # Notify peer or group participants about the security attempt
+    sender_id = resolve_user_id(data, getattr(request, "sid", None))
+    if not sender_id:
+        return
+    sender = db.session.get(User, sender_id)
+    sender_username = sender.username if sender else "User"
+    peer_id = safe_int((data or {}).get("peer_id"))
+    group_id = safe_int((data or {}).get("group_id"))
+
     if peer_id:
-        emit_to_user(peer_id, 'screenshot_attempt_alert', {
-            'user': sender_username,
-            'message': f"⚠️ {sender_username} attempted to take a screenshot in this secure chat."
+        emit_to_user(peer_id, "screenshot_attempt_alert", {
+            "user": sender_username,
+            "message": f"⚠️ {sender_username} triggered a screenshot/print shortcut.",
         })
-    elif group_id:
-        emit('screenshot_attempt_alert', {
-            'user': sender_username,
-            'message': f"⚠️ {sender_username} attempted to take a screenshot in this group chat."
+    elif group_id and GroupMember.query.filter_by(group_id=group_id, user_id=sender_id).first():
+        socketio.emit("screenshot_attempt_alert", {
+            "user": sender_username,
+            "message": f"⚠️ {sender_username} triggered a screenshot/print shortcut.",
         }, to=f"group_{group_id}", include_self=False)

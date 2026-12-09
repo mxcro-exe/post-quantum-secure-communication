@@ -1,60 +1,78 @@
-# ─────────────────────────────────────────────
-# Stage 1: Build liboqs from source
-# ─────────────────────────────────────────────
-FROM python:3.11-slim AS builder
+# Hardened Multi-Stage Container for QUANT PQC Platform
+# Uses pinned liboqs 0.16.0, non-root execution, minimal runtime libraries, and read-only FS compatibility.
 
-# Install build tools
-RUN apt-get update && apt-get install -y \
+FROM python:3.11-slim-bookworm AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
     cmake \
-    gcc \
-    g++ \
-    git \
-    make \
-    libssl-dev \
     ninja-build \
+    git \
+    libssl-dev \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Clone and build liboqs
-RUN git clone --depth 1 --branch main https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs && \
-    cmake -S /tmp/liboqs -B /tmp/liboqs/build \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DBUILD_SHARED_LIBS=ON \
-        -DOQS_BUILD_ONLY_LIB=ON \
-        -GNinja && \
-    cmake --build /tmp/liboqs/build --parallel && \
-    cmake --install /tmp/liboqs/build --prefix /usr/local
+# Build and install pinned liboqs 0.16.0 C shared library
+RUN git clone --branch 0.16.0 --depth 1 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs && \
+    cmake -S /tmp/liboqs -B /tmp/liboqs/build -GNinja \
+      -DBUILD_SHARED_LIBS=ON \
+      -DOQS_USE_OPENSSL=ON \
+      -DCMAKE_INSTALL_PREFIX=/usr/local && \
+    cmake --build /tmp/liboqs/build && \
+    cmake --install /tmp/liboqs/build && \
+    rm -rf /tmp/liboqs
 
-# ─────────────────────────────────────────────
-# Stage 2: Final Runtime Image
-# ─────────────────────────────────────────────
-FROM python:3.11-slim
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r /tmp/requirements.txt
 
-# Copy built liboqs shared library from builder
-COPY --from=builder /usr/local/lib /usr/local/lib
-COPY --from=builder /usr/local/include /usr/local/include
+# --- Final Runtime Stage ---
+FROM python:3.11-slim-bookworm
 
-# Refresh shared library cache
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    LD_LIBRARY_PATH="/usr/local/lib" \
+    FLASK_ENV=production \
+    FLASK_DEBUG=false \
+    SECURITY_POLICY=STRICT_PQC \
+    ALLOW_LEGACY_DEMO=false \
+    SESSION_COOKIE_SAMESITE=Strict \
+    ALLOW_PYTHON_ASCON_FALLBACK=false \
+    PORT=5000
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libssl3 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /usr/local/lib/liboqs* /usr/local/lib/
+COPY --from=builder /usr/local/include/oqs /usr/local/include/oqs
+COPY --from=builder /opt/venv /opt/venv
 RUN ldconfig
 
-# Set working directory
+# Create unprivileged service account with no login shell
+RUN groupadd --system quant && \
+    useradd --system --gid quant --create-home --home-dir /home/quant --shell /usr/sbin/nologin quant
+
 WORKDIR /app
+COPY --chown=quant:quant . /app
 
-# Copy requirements and install Python packages
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Create writable mount targets so container can run with `--read-only --tmpfs /tmp`
+RUN mkdir -p /app/instance /app/logs && chown -R quant:quant /app/instance /app/logs
 
-# Copy entire project
-COPY . .
+USER quant
 
-# Create instance directories for SQLite DB and uploads
-RUN mkdir -p instance/uploads instance/temp_downloads
+EXPOSE 5000
 
-# Environment variables (can be overridden by Render dashboard)
-ENV PYTHONUNBUFFERED=1
-ENV PORT=10000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/crypto/attestation', timeout=3)" || exit 1
 
-# Expose port
-EXPOSE 10000
-
-# Start the Flask + SocketIO server
-CMD ["python", "run.py"]
+# Run behind TLS reverse proxy; pass SECRET_KEY, QUANT_KMS_MASTER_KEY, REDIS_URL, ALLOWED_ORIGINS at runtime.
+# Recommended docker run flags: --read-only --tmpfs /tmp:noexec,nosuid,size=64m --cap-drop=ALL --security-opt=no-new-privileges
+CMD ["python", "wsgi.py"]

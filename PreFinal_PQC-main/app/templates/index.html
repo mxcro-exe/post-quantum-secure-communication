@@ -6,20 +6,13 @@
     <title>PQC Secure Communication Platform & Security Laboratory</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=2.5.2">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/quantum_flow.css') }}?v=2.5.2">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
-    <!-- Modern Lucide Vector Icons (Local Offline High-Speed Bundle with CDN Fallback) -->
+    <script src="{{ url_for('static', filename='js/vendor/chart.umd.min.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/vendor/socket.io.min.js') }}"></script>
+    <!-- Modern Lucide Vector Icons (Local Offline High-Speed Bundle) -->
     <script src="{{ url_for('static', filename='js/lucide.min.js') }}"></script>
-    <script>
-        if (!window.lucide) {
-            document.write('<script src="https://unpkg.com/lucide@latest/dist/umd/lucide.js"><\/script>');
-        }
-    </script>
-    <!-- Three.js Hardware Accelerated WebGL Engine -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- Self-Hosted Three.js WebGL Engine + @noble/post-quantum ML-KEM-1024 & ML-DSA-87 -->
+    <script src="{{ url_for('static', filename='js/vendor/three.min.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/vendor/noble-pq.min.js') }}"></script>
 </head>
 <body>
 
@@ -75,7 +68,7 @@
             
             <!-- Login -->
             <div id="login-box">
-                <form id="login-form" onsubmit="if(window.handleLoginSubmit){window.handleLoginSubmit(event);return false;}">
+                <form id="login-form">
                     <div class="form-group">
                         <label class="form-label" for="login-username">Username</label>
                         <input class="form-input" type="text" id="login-username" required placeholder="e.g. alice">
@@ -106,13 +99,13 @@
             
             <!-- Register -->
             <div id="register-box" style="display: none;">
-                <form id="register-form" onsubmit="if(window.handleRegisterSubmit){window.handleRegisterSubmit(event);return false;}">
+                <form id="register-form">
                     <div class="form-group">
                         <label class="form-label" for="register-username">Desired Username</label>
                         <input class="form-input" type="text" id="register-username" required placeholder="e.g. bob">
                     </div>
                     <div class="form-group">
-                        <label class="form-label" for="register-password">Password (min 6 chars)</label>
+                        <label class="form-label" for="register-password">Password (min 8 chars)</label>
                         <div class="password-input-wrapper">
                             <input class="form-input" type="password" id="register-password" required placeholder="••••••••">
                             <button type="button" class="password-toggle-btn" id="register-password-toggle" title="Show / Hide Password" aria-label="Toggle password visibility">
@@ -127,7 +120,7 @@
                             </button>
                         </div>
                     </div>
-                    <p class="crypto-note">Upon registration, a full identity suite will be generated: RSA-2048, ML-DSA-65, SLH-DSA, and X25519.</p>
+                    <p class="crypto-note">Upon registration, a Category 5 identity suite is generated &amp; encrypted at rest: ML-KEM-1024, ML-DSA-87, SLH-DSA, ECDSA-P384, and X25519.</p>
                     <button class="auth-btn" type="submit">Generate Cryptographic Identity</button>
                 </form>
                 <div class="auth-toggle">
@@ -259,7 +252,7 @@
                         <i data-lucide="shield-check" style="width:14px;height:14px;margin-right:4px;"></i>
                         <span>PQC QUANTUM-SAFE ACTIVE</span>
                     </span>
-                    <span class="crypto-chip">NIST FIPS 203 • ML-KEM-768</span>
+                    <span class="crypto-chip">NIST FIPS 203/204/205 • ML-KEM-1024</span>
                 </div>
                 
                 <div class="header-right-actions">
@@ -383,8 +376,8 @@
                             <input type="text" id="chat-search-input" class="chat-search-input" placeholder="Search contacts or groups...">
                         </div>
                         <div class="chat-folder-tabs">
-                            <button class="chat-folder-tab active" id="tab-chats-active" onclick="switchChatFolder('active')"><i data-lucide="message-square" style="width:14px;height:14px;margin-right:6px;"></i> Chats</button>
-                            <button class="chat-folder-tab" id="tab-chats-archived" onclick="switchChatFolder('archived')"><i data-lucide="archive" style="width:14px;height:14px;margin-right:6px;"></i> Archived <span id="archived-count-badge" class="chat-tab-count">0</span></button>
+                            <button class="chat-folder-tab active" id="tab-chats-active"><i data-lucide="message-square" style="width:14px;height:14px;margin-right:6px;"></i> Chats</button>
+                            <button class="chat-folder-tab" id="tab-chats-archived"><i data-lucide="archive" style="width:14px;height:14px;margin-right:6px;"></i> Archived <span id="archived-count-badge" class="chat-tab-count">0</span></button>
                         </div>
                         
                         <div class="panel-header" id="peers-header-label">Peer Connections</div>
@@ -435,13 +428,13 @@
                                         <select class="crypto-select modern-select" id="crypto-mode-select">
                                             <option value="Hybrid" selected>Hybrid (X25519 + ML-KEM)</option>
                                             <option value="PQC">Post-Quantum (ML-KEM)</option>
-                                            <option value="Modern Classical">Modern Classical (X25519)</option>
-                                            <option value="Classical">Classical Baseline (RSA-2048)</option>
+                                            <option value="Modern Classical">Modern Classical (X25519 — Legacy Demo)</option>
+                                            <option value="Classical">Classical Baseline (RSA-2048 — Blocked in STRICT_PQC)</option>
                                         </select>
                                         <select class="crypto-select modern-select" id="nist-level-select" title="NIST FIPS 203 Security Level">
-                                            <option value="3" selected>L3: Balanced (768)</option>
+                                            <option value="5" selected>L5: Maximum (1024)</option>
+                                            <option value="3">L3: Balanced (768)</option>
                                             <option value="1">L1: IoT / Fast (512)</option>
-                                            <option value="5">L5: Military (1024)</option>
                                         </select>
                                         <button class="action-btn pqc cyber-animated-btn" id="handshake-btn">
                                             <i data-lucide="zap" class="btn-icon-animated" style="width:15px;height:15px;margin-right:5px;"></i>
@@ -625,18 +618,18 @@
                                 <div class="compose-field">
                                     <label class="compose-label">Security Mode</label>
                                     <select class="compose-input" id="mail-mode">
-                                        <option value="Hybrid">Hybrid (X25519 + ML-KEM)</option>
+                                        <option value="Hybrid" selected>Hybrid (X25519 + ML-KEM)</option>
                                         <option value="PQC">Post-Quantum (ML-KEM)</option>
-                                        <option value="Modern Classical">Modern Classical (X25519)</option>
-                                        <option value="Classical">Classical Baseline (RSA-2048)</option>
+                                        <option value="Modern Classical">Modern Classical (Upgraded to Hybrid in STRICT_PQC)</option>
+                                        <option value="Classical">Classical Baseline (Upgraded to Hybrid in STRICT_PQC)</option>
                                     </select>
                                 </div>
                                 <div class="compose-field" id="mail-nist-level-field">
                                     <label class="compose-label">NIST Security Level</label>
                                     <select class="compose-input" id="mail-nist-level">
-                                        <option value="3" selected>Level 3: Balanced Standard (ML-KEM-768)</option>
+                                        <option value="5" selected>Level 5: Maximum Military Grade (ML-KEM-1024)</option>
+                                        <option value="3">Level 3: Balanced Standard (ML-KEM-768)</option>
                                         <option value="1">Level 1: IoT / High-Speed (ML-KEM-512)</option>
-                                        <option value="5">Level 5: Maximum Military Grade (ML-KEM-1024)</option>
                                     </select>
                                 </div>
                                 <div class="compose-body-wrap">
@@ -1543,8 +1536,9 @@
     </div>
 
     <script src="{{ url_for('static', filename='js/quantum_flow.js') }}?v=2.5.2"></script>
-    <script src="{{ url_for('static', filename='js/app.js') }}?v=2.5.2"></script>
-    <script>
+    <script src="{{ url_for('static', filename='js/e2ee_client.js') }}?v=3.0.0"></script>
+    <script src="{{ url_for('static', filename='js/app.js') }}?v=3.0.0"></script>
+    <script nonce="{{ csp_nonce }}">
         const hamburgerBtn = document.getElementById('hamburger-btn');
         const sidebarCloseBtn = document.getElementById('sidebar-close-btn');
         const sidebar = document.querySelector('.sidebar');

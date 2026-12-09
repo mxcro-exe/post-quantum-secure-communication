@@ -1,4 +1,33 @@
-// Global Platform State
+// Global Platform State & Security Helpers
+window.__QUANT_CSRF_TOKEN = '';
+
+function escapeHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// Automatically attach CSRF token header on same-origin state-changing fetch requests
+(() => {
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = function(input, init = {}) {
+        const opts = Object.assign({}, init);
+        const method = (opts.method || 'GET').toUpperCase();
+        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+            const headers = new Headers(opts.headers || {});
+            if (window.__QUANT_CSRF_TOKEN && !headers.has('X-CSRF-Token')) {
+                headers.set('X-CSRF-Token', window.__QUANT_CSRF_TOKEN);
+            }
+            opts.headers = headers;
+        }
+        return nativeFetch(input, opts);
+    };
+})();
+
 let socket = null;
 let currentUser = null;
 let activePeer = null;
@@ -105,6 +134,7 @@ function checkAuth() {
     fetch('/auth/me')
         .then(res => res.json())
         .then(data => {
+            if (data.csrf_token) window.__QUANT_CSRF_TOKEN = data.csrf_token;
             if (data.authenticated) {
                 userLoggedIn(data.user);
             } else {
@@ -150,6 +180,12 @@ function userLoggedIn(user) {
             socket.emit('get_online_users');
         }
     } catch (e) { console.warn("Socket init:", e); }
+
+    try {
+        if (window.QuantE2EE && currentUser && currentUser.username) {
+            window.QuantE2EE.publishPublicBundle(currentUser.username);
+        }
+    } catch (e) { console.warn("E2EE init:", e); }
 
     try { loadDashboardStats(); } catch (e) { console.warn("Dashboard stats:", e); }
     
@@ -198,7 +234,20 @@ function handleLoginSubmit(e) {
         body: JSON.stringify({ username, password })
     })
     .then(res => res.json().then(data => ({ status: res.status, ok: res.ok, data })))
-    .then(({ ok, data }) => {
+    .then(async ({ ok, data }) => {
+        if (data && data.mfa_required) {
+            const mfaCode = prompt('Multi-Factor Authentication enabled. Enter your 6-digit TOTP code:');
+            if (mfaCode) {
+                const retry = await fetch('/auth/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username, password, mfa_code: mfaCode.trim() })
+                });
+                const retryData = await retry.json();
+                ok = retry.ok;
+                data = retryData;
+            }
+        }
         if (!ok || data.error) {
             if (authError) {
                 authError.style.color = 'var(--color-danger)';
@@ -210,6 +259,7 @@ function handleLoginSubmit(e) {
                 if (window.lucide) lucide.createIcons();
             }
         } else {
+            if (data.csrf_token) window.__QUANT_CSRF_TOKEN = data.csrf_token;
             if (submitBtn) {
                 submitBtn.innerHTML = `<i data-lucide="check" style="width:16px;height:16px;margin-right:6px;"></i> Verified! Initiating Quantum Teleportation...`;
                 if (window.lucide) lucide.createIcons();
@@ -261,10 +311,10 @@ function handleRegisterSubmit(e) {
         return false;
     }
     
-    if (password.length < 6) {
+    if (password.length < 8) {
         if (authError) {
             authError.style.color = 'var(--color-danger)';
-            authError.innerText = 'Password must be at least 6 characters.';
+            authError.innerText = 'Password must be at least 8 characters.';
         }
         return false;
     }
@@ -356,6 +406,19 @@ function setupAuthForms() {
     if (logoutBtn) {
         logoutBtn.onclick = logoutUser;
     }
+
+    const tabActive = document.getElementById('tab-chats-active');
+    if (tabActive) {
+        tabActive.addEventListener('click', () => {
+            if (typeof switchChatFolder === 'function') switchChatFolder('active');
+        });
+    }
+    const tabArchived = document.getElementById('tab-chats-archived');
+    if (tabArchived) {
+        tabArchived.addEventListener('click', () => {
+            if (typeof switchChatFolder === 'function') switchChatFolder('archived');
+        });
+    }
 }
 
 function logoutUser() {
@@ -369,9 +432,20 @@ function logoutUser() {
 let socketInitialized = false;
 
 // WebSocket Connection & Real-Time Security Monitor Listener
-function initSocket() {
+async function initSocket() {
     if (!socket) {
+        let ticket = '';
+        try {
+            const tr = await fetch('/auth/ws_ticket');
+            if (tr.ok) {
+                const td = await tr.json();
+                ticket = td.ws_ticket || '';
+            }
+        } catch (err) {
+            console.warn('WS ticket fetch failed:', err);
+        }
         socket = io({
+            auth: { ws_ticket: ticket },
             reconnection: true,
             reconnectionAttempts: Infinity,
             reconnectionDelay: 1000,
@@ -472,11 +546,18 @@ function initSocket() {
     });
 
     socket.on('session_status', (data) => {
-        if (activePeer && String(activePeer.id) === String(data.peer_id) && data.secured) {
-            activeSession.secured = true;
-            activeSession.hash = data.hash;
-            activeSession.mode = data.mode;
-            updateSessionUI();
+        if (activePeer && String(activePeer.id) === String(data.peer_id)) {
+            if (data.secured) {
+                activeSession.secured = true;
+                activeSession.hash = data.hash;
+                activeSession.mode = data.mode;
+                updateSessionUI();
+            } else if (data.rekey_required) {
+                activeSession.secured = false;
+                activeSession.hash = '';
+                updateSessionUI();
+                appendConsoleLog('Session key unavailable; please Execute Handshake to establish a fresh PQC ratchet.', 'warn');
+            }
         }
     });
     
@@ -536,8 +617,23 @@ function initSocket() {
         updateDashboardCounters('messages');
     });
 
-    socket.on('receive_group_message', (data) => {
+    socket.on('receive_group_message', async (data) => {
         if (activeGroup && activeGroup.id === data.group_id) {
+            if (!data.decrypted_content && data.id) {
+                try {
+                    const dr = await fetch('/api/chat/decrypt_group_frame', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ message_id: data.id })
+                    });
+                    if (dr.ok) {
+                        const dj = await dr.json();
+                        data.decrypted_content = dj.decrypted_content || '[Encrypted Group Payload]';
+                    }
+                } catch (e) {
+                    data.decrypted_content = '[Encrypted Group Payload]';
+                }
+            }
             const type = (currentUser && currentUser.id === data.sender_id) ? 'sent' : 'received';
             appendGroupMessage(data, type);
         }
@@ -985,11 +1081,12 @@ function renderChatUsers() {
         if (pref.is_locked) badgesHtml += '<span class="item-badge badge-locked" title="Passcode Locked"><i data-lucide="lock" style="width:11px;height:11px;margin-right:2px;"></i> Lock</span>';
         if (pref.is_blocked) badgesHtml += '<span class="item-badge badge-blocked" title="Blocked User"><i data-lucide="ban" style="width:11px;height:11px;margin-right:2px;"></i> Blocked</span>';
 
+        const safeName = escapeHtml(u.username);
         li.innerHTML = `
-            <div class="user-avatar">${initial}</div>
+            <div class="user-avatar">${escapeHtml(initial)}</div>
             <div class="user-info">
                 <div style="display:flex; align-items:center;">
-                    <span class="user-name">${u.username}</span>
+                    <span class="user-name">${safeName}</span>
                     ${badgesHtml}
                 </div>
                 <div class="user-status ${isOnline ? 'status-online' : 'status-offline'}">
@@ -997,9 +1094,16 @@ function renderChatUsers() {
                 </div>
             </div>
             <div class="item-actions">
-                <button class="item-delete-btn" title="Delete chat with ${u.username}" onclick="event.stopPropagation(); deletePeerChat(${u.id}, '${u.username}');"><i data-lucide="trash-2" style="width:14px;height:14px;"></i></button>
+                <button class="item-delete-btn" title="Delete chat with ${safeName}"><i data-lucide="trash-2" style="width:14px;height:14px;"></i></button>
             </div>
         `;
+        const delBtn = li.querySelector('.item-delete-btn');
+        if (delBtn) {
+            delBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                deletePeerChat(u.id, u.username);
+            });
+        }
 
         li.onclick = () => {
             if (pref.is_locked && !unlockedChats.has(`peer_${u.id}`)) {
@@ -1068,21 +1172,29 @@ function renderGroupChats() {
         if (pref.is_locked) badgesHtml += '<span class="item-badge badge-locked" title="Passcode Locked"><i data-lucide="lock" style="width:11px;height:11px;margin-right:2px;"></i> Lock</span>';
 
         const actionIcon = g.is_admin ? 'trash-2' : 'log-out';
+        const safeGroupName = escapeHtml(g.name);
         li.innerHTML = `
-            <div class="group-avatar">${initial}</div>
+            <div class="group-avatar">${escapeHtml(initial)}</div>
             <div class="group-info">
                 <div style="display:flex; align-items:center;">
-                    <span class="group-name">${g.name}</span>
+                    <span class="group-name">${safeGroupName}</span>
                     ${badgesHtml}
                 </div>
-                <div class="group-members-count">${g.member_count} member${g.member_count !== 1 ? 's' : ''}</div>
+                <div class="group-members-count">${Number(g.member_count) || 0} member${g.member_count !== 1 ? 's' : ''}</div>
             </div>
             <div class="item-actions">
-                <button class="item-delete-btn" title="${g.is_admin ? 'Delete Group' : 'Leave Group'}" onclick="event.stopPropagation(); deleteGroup(${g.id}, '${g.name.replace(/'/g, "\\'")}', ${g.is_admin});">
+                <button class="item-delete-btn" title="${g.is_admin ? 'Delete Group' : 'Leave Group'}">
                     <i data-lucide="${actionIcon}" style="width:14px;height:14px;"></i>
                 </button>
             </div>
         `;
+        const gDelBtn = li.querySelector('.item-delete-btn');
+        if (gDelBtn) {
+            gDelBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                deleteGroup(g.id, g.name, g.is_admin);
+            });
+        }
         li.onclick = () => {
             if (pref.is_locked && !unlockedChats.has(`group_${g.id}`)) {
                 promptChatUnlock('group', g);
@@ -1821,7 +1933,7 @@ function openChatInfoModal() {
         .then(info => {
             if (!bodyEl) return;
             if (info.error) {
-                bodyEl.innerHTML = `<div style="color:var(--color-danger); padding:20px;">${info.error}</div>`;
+                bodyEl.innerHTML = `<div style="color:var(--color-danger); padding:20px;">${escapeHtml(info.error)}</div>`;
                 return;
             }
 
@@ -1829,13 +1941,13 @@ function openChatInfoModal() {
                 const initial = (info.username || '?')[0].toUpperCase();
                 bodyEl.innerHTML = `
                     <div class="info-header-box">
-                        <div class="info-avatar">${initial}</div>
+                        <div class="info-avatar">${escapeHtml(initial)}</div>
                         <div class="info-meta">
-                            <h4>${info.username}</h4>
-                            <p>${info.email}</p>
+                            <h4>${escapeHtml(info.username)}</h4>
+                            <p>${escapeHtml(info.email)}</p>
                             <p style="font-size:0.75rem; margin-top:4px;">
                                 <span class="status-dot" style="background:${info.is_online ? 'var(--color-primary)' : 'var(--text-muted)'}; display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:4px;"></span>
-                                ${info.is_online ? 'Active Online' : 'Offline'} • Registered ${new Date(info.created_at).toLocaleDateString()}
+                                ${info.is_online ? 'Active Online' : 'Offline'} • Registered ${escapeHtml(new Date(info.created_at).toLocaleDateString())}
                             </p>
                         </div>
                     </div>
@@ -1843,19 +1955,19 @@ function openChatInfoModal() {
                     <div class="info-section-title">Cryptographic Identity Keys</div>
                     <div class="info-key-card">
                         <div class="info-key-title">Classical RSA-2048 Public Key</div>
-                        <div class="info-key-val">${info.keys.rsa_2048}</div>
+                        <div class="info-key-val">${escapeHtml(info.keys.rsa_2048)}</div>
                     </div>
                     <div class="info-key-card">
-                        <div class="info-key-title">Post-Quantum ML-DSA-65 (Dilithium3) Signature Key</div>
-                        <div class="info-key-val">${info.keys.mldsa_65}</div>
+                        <div class="info-key-title">Post-Quantum ML-DSA Signature Key</div>
+                        <div class="info-key-val">${escapeHtml(info.keys.mldsa_65)}</div>
                     </div>
                     <div class="info-key-card">
                         <div class="info-key-title">Modern Classical X25519 Curve Key</div>
-                        <div class="info-key-val">${info.keys.x25519}</div>
+                        <div class="info-key-val">${escapeHtml(info.keys.x25519)}</div>
                     </div>
                     <div class="info-key-card">
                         <div class="info-key-title">SLH-DSA (SPHINCS+) Stateless Hash Signature</div>
-                        <div class="info-key-val">${info.keys.slh_dsa}</div>
+                        <div class="info-key-val">${escapeHtml(info.keys.slh_dsa)}</div>
                     </div>
 
                     <div class="info-section-title">Active Session Metrics</div>
@@ -1869,12 +1981,12 @@ function openChatInfoModal() {
                         <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
                             <span style="color:var(--text-muted);">Shared Key SHA-256:</span>
                             <span style="font-family:monospace; color:var(--text-main); font-size:0.8rem;">
-                                ${info.session.session_hash ? info.session.session_hash.slice(0, 16) + '...' : 'None'}
+                                ${info.session.session_hash ? escapeHtml(info.session.session_hash.slice(0, 16)) + '...' : 'None'}
                             </span>
                         </div>
                         <div style="display:flex; justify-content:space-between;">
                             <span style="color:var(--text-muted);">Total Messages:</span>
-                            <span style="font-weight:700; color:var(--text-main);">${info.message_count} packets</span>
+                            <span style="font-weight:700; color:var(--text-main);">${Number(info.message_count) || 0} packets</span>
                         </div>
                     </div>
                 `;
@@ -1885,8 +1997,8 @@ function openChatInfoModal() {
                     membersListHtml += `
                         <div class="info-member-row">
                             <div>
-                                <span style="font-weight:600;">${m.username}</span>
-                                <span style="font-size:0.75rem; color:var(--text-muted); margin-left:6px;">(${m.email})</span>
+                                <span style="font-weight:600;">${escapeHtml(m.username)}</span>
+                                <span style="font-size:0.75rem; color:var(--text-muted); margin-left:6px;">(${escapeHtml(m.email)})</span>
                                 ${m.is_admin ? '<span class="item-badge" style="background:rgba(255,193,7,0.2); color:#ffc107;">Admin</span>' : ''}
                             </div>
                             <span style="font-size:0.75rem; color:${m.is_online ? 'var(--color-primary)' : 'var(--text-muted)'};">
@@ -1898,21 +2010,21 @@ function openChatInfoModal() {
 
                 bodyEl.innerHTML = `
                     <div class="info-header-box">
-                        <div class="info-avatar">${initial}</div>
+                        <div class="info-avatar">${escapeHtml(initial)}</div>
                         <div class="info-meta">
-                            <h4>${info.name}</h4>
-                            <p>Admin: <strong>${info.admin_username}</strong></p>
-                            <p style="font-size:0.75rem; margin-top:4px;">Created ${new Date(info.created_at).toLocaleDateString()} • ${info.member_count} members</p>
+                            <h4>${escapeHtml(info.name)}</h4>
+                            <p>Admin: <strong>${escapeHtml(info.admin_username)}</strong></p>
+                            <p style="font-size:0.75rem; margin-top:4px;">Created ${escapeHtml(new Date(info.created_at).toLocaleDateString())} • ${Number(info.member_count) || 0} members</p>
                         </div>
                     </div>
 
                     <div class="info-section-title">Cryptographic Architecture</div>
                     <div class="info-key-card">
                         <div class="info-key-title">Multi-Party PQC Stream Specification</div>
-                        <div class="info-key-val">${info.crypto_spec}</div>
+                        <div class="info-key-val">${escapeHtml(info.crypto_spec)}</div>
                     </div>
 
-                    <div class="info-section-title">Group Members (${info.member_count})</div>
+                    <div class="info-section-title">Group Members (${Number(info.member_count) || 0})</div>
                     <div class="info-member-list">
                         ${membersListHtml}
                     </div>
@@ -1920,7 +2032,7 @@ function openChatInfoModal() {
             }
         })
         .catch(err => {
-            if (bodyEl) bodyEl.innerHTML = `<div style="color:var(--color-danger); padding:20px;">Failed to load info: ${err}</div>`;
+            if (bodyEl) bodyEl.innerHTML = `<div style="color:var(--color-danger); padding:20px;">Failed to load info: ${escapeHtml(err && err.message ? err.message : err)}</div>`;
         });
 }
 
@@ -2188,40 +2300,44 @@ function appendMessage(data, type) {
     if (data.iv) bubble.setAttribute('data-msg-iv', data.iv);
     const detailId = `crypto-detail-${data.id || Math.random().toString(36).substr(2, 5)}`;
     
-    const deleteBtnHtml = data.id 
-        ? `<button class="msg-delete-btn" title="Delete message" onclick="deleteSingleMessage(${data.id}, '${bubbleId}')">🗑️</button>`
+    const deleteBtnHtml = data.id
+        ? `<button class="msg-delete-btn" title="Delete message">🗑️</button>`
         : '';
-        
-    const expiringTagHtml = data.expires_at 
-        ? `<span class="msg-expiring-tag" title="Disappearing message"><i data-lucide="clock" style="width:11px;height:11px;vertical-align:middle;"></i> Expiring</span>` 
+
+    const expiringTagHtml = data.expires_at
+        ? `<span class="msg-expiring-tag" title="Disappearing message"><i data-lucide="clock" style="width:11px;height:11px;vertical-align:middle;"></i> Expiring</span>`
         : '';
-        
+
     const reportSenderId = data.sender_id || (activePeer ? activePeer.id : 0);
-    const reportSenderName = (data.sender_username || (activePeer ? activePeer.username : 'User')).replace(/'/g, "\\'");
+    const reportSenderName = data.sender_username || (activePeer ? activePeer.username : 'User');
     const reportBtnHtml = (type === 'received')
-        ? `<button class="msg-report-btn" title="Report message for misuse" onclick="openReportModal(${reportSenderId}, '${reportSenderName}', ${data.id || 'null'})"><i data-lucide="flag" style="width:11px;height:11px;vertical-align:middle;"></i></button>`
+        ? `<button class="msg-report-btn" title="Report message for misuse"><i data-lucide="flag" style="width:11px;height:11px;vertical-align:middle;"></i></button>`
         : '';
-        
+
     bubble.innerHTML = `
         <div class="bubble-content">
-            <div class="bubble-text">${data.decrypted_content || data.message || ''}</div>
-            <div class="crypto-details-trigger" onclick="toggleCryptoDetails('${detailId}')">View Packet Metadata</div>
-            <div class="crypto-details-pane" id="${detailId}">
-                <div class="crypto-detail-section"><div class="crypto-detail-title">Ciphertext</div><div class="crypto-detail-val">${data.encrypted_payload || ''}</div></div>
-                <div class="crypto-detail-section"><div class="crypto-detail-title">IV</div><div class="crypto-detail-val">${data.iv || ''}</div></div>
-                <div class="crypto-detail-section"><div class="crypto-detail-title">GCM Auth Tag</div><div class="crypto-detail-val">${data.auth_tag || ''}</div></div>
-                <div class="crypto-detail-section"><div class="crypto-detail-title">Signature (${data.signature_type || 'ML-DSA'})</div><div class="crypto-detail-val">${data.signature || ''}</div></div>
+            <div class="bubble-text">${escapeHtml(data.decrypted_content || data.message || '')}</div>
+            <div class="crypto-details-trigger" onclick="toggleCryptoDetails('${escapeHtml(detailId)}')">View Packet Metadata</div>
+            <div class="crypto-details-pane" id="${escapeHtml(detailId)}">
+                <div class="crypto-detail-section"><div class="crypto-detail-title">Ciphertext</div><div class="crypto-detail-val">${escapeHtml(data.encrypted_payload || '')}</div></div>
+                <div class="crypto-detail-section"><div class="crypto-detail-title">IV</div><div class="crypto-detail-val">${escapeHtml(data.iv || '')}</div></div>
+                <div class="crypto-detail-section"><div class="crypto-detail-title">GCM Auth Tag</div><div class="crypto-detail-val">${escapeHtml(data.auth_tag || '')}</div></div>
+                <div class="crypto-detail-section"><div class="crypto-detail-title">Signature (${escapeHtml(data.signature_type || 'ML-DSA')})</div><div class="crypto-detail-val">${escapeHtml(data.signature || '')}</div></div>
             </div>
         </div>
         <div class="bubble-meta">
             ${expiringTagHtml}
-            <span class="crypto-tag">${data.mode || 'Hybrid'}</span>
-            <span>#${data.sequence_number || 1}</span>
-            <span>${data.timestamp ? new Date(data.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}</span>
+            <span class="crypto-tag">${escapeHtml(data.mode || 'Hybrid')}</span>
+            <span>#${Number(data.sequence_number) || 1}</span>
+            <span>${escapeHtml(data.timestamp ? new Date(data.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}))}</span>
             ${reportBtnHtml}
             ${deleteBtnHtml}
         </div>
     `;
+    const rptBtn = bubble.querySelector('.msg-report-btn');
+    if (rptBtn) rptBtn.addEventListener('click', () => openReportModal(reportSenderId, reportSenderName, data.id || null));
+    const delBtn = bubble.querySelector('.msg-delete-btn');
+    if (delBtn && data.id) delBtn.addEventListener('click', () => deleteSingleMessage(data.id, bubbleId));
     scroller.appendChild(bubble);
     scroller.scrollTop = scroller.scrollHeight;
     if (window.lucide) lucide.createIcons();
@@ -2246,45 +2362,49 @@ function appendGroupMessage(data, type) {
     if (data.iv) bubble.setAttribute('data-msg-iv', data.iv);
     const detailId = `crypto-detail-${data.id || Math.random().toString(36).substr(2, 5)}`;
     
-    const senderTag = (type === 'received' && data.sender_username) 
-        ? `<div style="font-size:0.75rem; font-weight:700; color:var(--color-primary); margin-bottom:4px;">${data.sender_username}</div>`
-        : '';
-        
-    const deleteBtnHtml = data.id 
-        ? `<button class="msg-delete-btn" title="Delete message" onclick="deleteSingleMessage(${data.id}, '${bubbleId}')">🗑️</button>`
+    const senderTag = (type === 'received' && data.sender_username)
+        ? `<div style="font-size:0.75rem; font-weight:700; color:var(--color-primary); margin-bottom:4px;">${escapeHtml(data.sender_username)}</div>`
         : '';
 
-    const expiringTagHtml = data.expires_at 
-        ? `<span class="msg-expiring-tag" title="Disappearing message"><i data-lucide="clock" style="width:11px;height:11px;vertical-align:middle;"></i> Expiring</span>` 
+    const deleteBtnHtml = data.id
+        ? `<button class="msg-delete-btn" title="Delete message">🗑️</button>`
+        : '';
+
+    const expiringTagHtml = data.expires_at
+        ? `<span class="msg-expiring-tag" title="Disappearing message"><i data-lucide="clock" style="width:11px;height:11px;vertical-align:middle;"></i> Expiring</span>`
         : '';
 
     const reportSenderId = data.sender_id || 0;
-    const reportSenderName = (data.sender_username || 'User').replace(/'/g, "\\'");
+    const reportSenderName = data.sender_username || 'User';
     const reportBtnHtml = (type === 'received')
-        ? `<button class="msg-report-btn" title="Report message for misuse" onclick="openReportModal(${reportSenderId}, '${reportSenderName}', ${data.id || 'null'})"><i data-lucide="flag" style="width:11px;height:11px;vertical-align:middle;"></i></button>`
+        ? `<button class="msg-report-btn" title="Report message for misuse"><i data-lucide="flag" style="width:11px;height:11px;vertical-align:middle;"></i></button>`
         : '';
 
     bubble.innerHTML = `
         <div class="bubble-content">
             ${senderTag}
-            <div class="bubble-text">${data.decrypted_content || data.message || ''}</div>
-            <div class="crypto-details-trigger" onclick="toggleCryptoDetails('${detailId}')">View Packet Metadata</div>
-            <div class="crypto-details-pane" id="${detailId}">
-                <div class="crypto-detail-section"><div class="crypto-detail-title">Ciphertext</div><div class="crypto-detail-val">${data.encrypted_payload || 'N/A'}</div></div>
-                <div class="crypto-detail-section"><div class="crypto-detail-title">IV</div><div class="crypto-detail-val">${data.iv || 'N/A'}</div></div>
-                <div class="crypto-detail-section"><div class="crypto-detail-title">GCM Auth Tag</div><div class="crypto-detail-val">${data.auth_tag || 'N/A'}</div></div>
-                <div class="crypto-detail-section"><div class="crypto-detail-title">Signature (${data.signature_type || 'ML-DSA'})</div><div class="crypto-detail-val">${data.signature || 'N/A'}</div></div>
+            <div class="bubble-text">${escapeHtml(data.decrypted_content || data.message || '')}</div>
+            <div class="crypto-details-trigger" onclick="toggleCryptoDetails('${escapeHtml(detailId)}')">View Packet Metadata</div>
+            <div class="crypto-details-pane" id="${escapeHtml(detailId)}">
+                <div class="crypto-detail-section"><div class="crypto-detail-title">Ciphertext</div><div class="crypto-detail-val">${escapeHtml(data.encrypted_payload || 'N/A')}</div></div>
+                <div class="crypto-detail-section"><div class="crypto-detail-title">IV</div><div class="crypto-detail-val">${escapeHtml(data.iv || 'N/A')}</div></div>
+                <div class="crypto-detail-section"><div class="crypto-detail-title">GCM Auth Tag</div><div class="crypto-detail-val">${escapeHtml(data.auth_tag || 'N/A')}</div></div>
+                <div class="crypto-detail-section"><div class="crypto-detail-title">Signature (${escapeHtml(data.signature_type || 'ML-DSA')})</div><div class="crypto-detail-val">${escapeHtml(data.signature || 'N/A')}</div></div>
             </div>
         </div>
         <div class="bubble-meta">
             ${expiringTagHtml}
-            <span class="crypto-tag">${data.mode || 'Hybrid'}</span>
-            <span>#${data.sequence_number || 1}</span>
-            <span>${data.timestamp ? new Date(data.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}</span>
+            <span class="crypto-tag">${escapeHtml(data.mode || 'Hybrid')}</span>
+            <span>#${Number(data.sequence_number) || 1}</span>
+            <span>${escapeHtml(data.timestamp ? new Date(data.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}))}</span>
             ${reportBtnHtml}
             ${deleteBtnHtml}
         </div>
     `;
+    const gRptBtn = bubble.querySelector('.msg-report-btn');
+    if (gRptBtn) gRptBtn.addEventListener('click', () => openReportModal(reportSenderId, reportSenderName, data.id || null));
+    const gDelBtn = bubble.querySelector('.msg-delete-btn');
+    if (gDelBtn && data.id) gDelBtn.addEventListener('click', () => deleteSingleMessage(data.id, bubbleId));
     scroller.appendChild(bubble);
     scroller.scrollTop = scroller.scrollHeight;
     if (window.lucide) lucide.createIcons();
@@ -2528,15 +2648,15 @@ function renderMailList(emails, folder) {
         const row = document.createElement('div');
         row.className = `mail-row ${e.is_read ? '' : 'unread'}`;
         row.innerHTML = `
-            <div class="mr-avatar ${folder === 'sent' ? 'sent-avatar' : ''}">${initials}</div>
+            <div class="mr-avatar ${folder === 'sent' ? 'sent-avatar' : ''}">${escapeHtml(initials)}</div>
             <div class="mr-body">
-                <div class="mr-from">${name}</div>
-                <div class="mr-subject">${e.subject || '(no subject)'}</div>
-                <div class="mr-preview">${preview}</div>
+                <div class="mr-from">${escapeHtml(name)}</div>
+                <div class="mr-subject">${escapeHtml(e.subject || '(no subject)')}</div>
+                <div class="mr-preview">${escapeHtml(preview)}</div>
             </div>
             <div class="mr-meta">
-                <div class="mr-time">${timeStr}</div>
-                <div class="mr-enc-badge"><i data-lucide="shield-check" style="width:12px;height:12px;margin-right:4px;"></i> ${modeShort}</div>
+                <div class="mr-time">${escapeHtml(timeStr)}</div>
+                <div class="mr-enc-badge"><i data-lucide="shield-check" style="width:12px;height:12px;margin-right:4px;"></i> ${escapeHtml(modeShort)}</div>
             </div>
         `;
         row.onclick = () => {
@@ -2560,17 +2680,17 @@ function readEmail(mailId) {
                 ? `<span style="background:rgba(0,230,118,0.15);color:var(--color-primary);border:1px solid rgba(0,230,118,0.3);padding:4px 10px;border-radius:8px;font-size:0.78rem;font-family:var(--font-mono);">✅ ML-DSA VERIFIED</span>`
                 : `<span style="background:rgba(255,61,0,0.15);color:var(--color-danger);border:1px solid rgba(255,61,0,0.3);padding:4px 10px;border-radius:8px;font-size:0.78rem;font-family:var(--font-mono);">❌ SIG FAILED</span>`;
             card.innerHTML = `
-                <h2 style="font-size:1.3rem;font-weight:700;margin-bottom:16px;color:var(--text-main);">${data.subject}</h2>
+                <h2 style="font-size:1.3rem;font-weight:700;margin-bottom:16px;color:var(--text-main);">${escapeHtml(data.subject)}</h2>
                 <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:20px;">
-                    <div style="font-size:0.83rem;color:var(--text-muted);"><strong style="color:var(--text-main);">From:</strong> ${data.sender_email}</div>
-                    <div style="font-size:0.83rem;color:var(--text-muted);"><strong style="color:var(--text-main);">To:</strong> ${data.receiver_email}</div>
+                    <div style="font-size:0.83rem;color:var(--text-muted);"><strong style="color:var(--text-main);">From:</strong> ${escapeHtml(data.sender_email)}</div>
+                    <div style="font-size:0.83rem;color:var(--text-muted);"><strong style="color:var(--text-main);">To:</strong> ${escapeHtml(data.receiver_email)}</div>
                     <div style="display:flex;align-items:center;gap:10px;margin-top:4px;">
-                        <span style="font-size:0.78rem;font-family:var(--font-mono);color:var(--color-classical);">Mode: ${data.mode}</span>
+                        <span style="font-size:0.78rem;font-family:var(--font-mono);color:var(--color-classical);">Mode: ${escapeHtml(data.mode)}</span>
                         ${sigBadge}
                     </div>
                 </div>
                 <hr style="border:none;border-top:1px solid var(--border-color);margin-bottom:20px;">
-                <div style="font-size:0.92rem;line-height:1.8;color:var(--text-main);white-space:pre-wrap;">${data.decrypted_body}</div>
+                <div style="font-size:0.92rem;line-height:1.8;color:var(--text-main);white-space:pre-wrap;">${escapeHtml(data.decrypted_body)}</div>
             `;
         });
 }
@@ -2702,29 +2822,33 @@ function loadFilesList() {
                 let tsDisplay = '';
                 if (f.timestamp) { const d = new Date(f.timestamp); tsDisplay = d.toLocaleDateString() + ' ' + d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}); }
                 const mimeShort = (f.file_type || 'octet-stream').replace(/^(application|image|video|audio)\//,'');
-                const safeFilename = (f.filename||'').replace(/'/g,"\\'")
+                const safeNameDisp = escapeHtml(f.filename && f.filename.length > 30 ? f.filename.slice(0,27)+'...' : (f.filename||''));
                 tr.innerHTML = `
                     <td style="font-weight:700;">
                         <div style="display:flex;align-items:center;gap:8px;">
                             <i data-lucide="${fileIcon}" style="width:16px;height:16px;color:${iconColor};flex-shrink:0;"></i>
-                            <span title="${f.filename}">${f.filename && f.filename.length > 30 ? f.filename.slice(0,27)+'...' : (f.filename||'')}</span>
+                            <span title="${escapeHtml(f.filename || '')}">${safeNameDisp}</span>
                         </div>
                     </td>
-                    <td style="font-size:0.82rem;">${sizeDisplay}</td>
-                    <td><span style="font-size:0.75rem;color:var(--text-muted);">${mimeShort}</span></td>
-                    <td style="font-family:var(--font-mono); font-size:0.72rem;">${hashBadge} ${(displayDigest||'').slice(0,14)}...</td>
-                    <td style="font-size:0.79rem;color:var(--text-muted);">${tsDisplay}</td>
+                    <td style="font-size:0.82rem;">${escapeHtml(sizeDisplay)}</td>
+                    <td><span style="font-size:0.75rem;color:var(--text-muted);">${escapeHtml(mimeShort)}</span></td>
+                    <td style="font-family:var(--font-mono); font-size:0.72rem;">${hashBadge} ${escapeHtml((displayDigest||'').slice(0,14))}...</td>
+                    <td style="font-size:0.79rem;color:var(--text-muted);">${escapeHtml(tsDisplay)}</td>
                     <td>
                         <div style="display:flex;gap:6px;align-items:center;">
-                            <button class="action-btn sm pqc" onclick="downloadEncryptedFile(${f.id},'${safeFilename}')" title="Decrypt &amp; Download">
+                            <button class="action-btn sm pqc file-dl-btn" title="Decrypt &amp; Download">
                                 <i data-lucide="download" style="width:13px;height:13px;margin-right:4px;"></i>Download
                             </button>
-                            <button class="action-btn sm" style="background:rgba(239,68,68,0.12);color:#ef4444;border-color:rgba(239,68,68,0.2);" onclick="deleteEncryptedFile(${f.id},'${safeFilename}')" title="Delete">
+                            <button class="action-btn sm file-rm-btn" style="background:rgba(239,68,68,0.12);color:#ef4444;border-color:rgba(239,68,68,0.2);" title="Delete">
                                 <i data-lucide="trash-2" style="width:13px;height:13px;"></i>
                             </button>
                         </div>
                     </td>
                 `;
+                const dlBtn = tr.querySelector('.file-dl-btn');
+                if (dlBtn) dlBtn.addEventListener('click', () => downloadEncryptedFile(f.id, f.filename));
+                const rmBtn = tr.querySelector('.file-rm-btn');
+                if (rmBtn) rmBtn.addEventListener('click', () => deleteEncryptedFile(f.id, f.filename));
                 tbody.appendChild(tr);
             });
             if (window.lucide) lucide.createIcons();
@@ -2850,9 +2974,10 @@ function testPrimitiveLive(primitiveName) {
     })
     .then(data => renderPrimitiveTestResult(data))
     .catch(err => {
-        // Resilient client-side fallback calculation
-        const fallback = generateClientPrimitiveSimulation(primitiveName);
-        renderPrimitiveTestResult(fallback);
+        const bodyEl = document.getElementById('primitive-modal-body');
+        if (bodyEl) {
+            bodyEl.innerHTML = `<div style="padding:18px;color:var(--color-danger);font-family:var(--font-mono);">❌ Live primitive test failed (${escapeHtml(err.message || 'Server error')}).</div>`;
+        }
     });
 }
 
@@ -2935,7 +3060,7 @@ function setupCryptoLabSandbox() {
         if (window.lucide) lucide.createIcons();
 
         outputEl.style.display = 'block';
-        outputEl.innerHTML = `<div class="log-entry warn">> [SANDBOX] Executing ${alg} on input: "${text}"...</div>`;
+        outputEl.innerHTML = `<div class="log-entry warn">> [SANDBOX] Executing ${escapeHtml(alg)} on input: "${escapeHtml(text)}"...</div>`;
 
         fetch(`${getApiBaseUrl()}/api/crypto/test_primitive`, {
             method: 'POST',
@@ -2946,22 +3071,18 @@ function setupCryptoLabSandbox() {
         .then(data => {
             const d = data.details || {};
             outputEl.innerHTML += `
-                <div class="log-entry success">> ✅ Completed in ${data.time_taken_ms} ms. Status: ${data.verified ? 'VERIFIED' : 'FAILED'}</div>
-                <div class="log-entry">> Operation: ${d.operation || 'Completed'}</div>
-                ${d.ciphertext ? `<div class="log-entry">> Ciphertext: ${d.ciphertext}</div>` : ''}
-                ${d.signature_preview ? `<div class="log-entry">> Digital Signature: ${d.signature_preview}</div>` : ''}
-                ${d.digest_hex ? `<div class="log-entry">> Hash Digest: ${d.digest_hex}</div>` : ''}
-                ${d.verification ? `<div class="log-entry success">> Verification: ${d.verification}</div>` : ''}
+                <div class="log-entry ${data.verified ? 'success' : 'danger'}">> ${data.verified ? '✅' : '❌'} Completed in ${escapeHtml(data.time_taken_ms)} ms. Status: ${data.verified ? 'VERIFIED' : 'FAILED'}</div>
+                <div class="log-entry">> Operation: ${escapeHtml(d.operation || 'Completed')}</div>
+                ${d.ciphertext ? `<div class="log-entry">> Ciphertext: ${escapeHtml(d.ciphertext)}</div>` : ''}
+                ${d.signature_preview ? `<div class="log-entry">> Digital Signature: ${escapeHtml(d.signature_preview)}</div>` : ''}
+                ${d.digest_hex ? `<div class="log-entry">> Hash Digest: ${escapeHtml(d.digest_hex)}</div>` : ''}
+                ${d.verification ? `<div class="log-entry success">> Verification: ${escapeHtml(d.verification)}</div>` : ''}
+                ${d.error ? `<div class="log-entry danger">> Error: ${escapeHtml(d.error)}</div>` : ''}
             `;
             outputEl.scrollTop = outputEl.scrollHeight;
         })
-        .catch(() => {
-            const fallback = generateClientPrimitiveSimulation(alg);
-            outputEl.innerHTML += `
-                <div class="log-entry success">> ✅ Executed in ${fallback.time_taken_ms} ms (Simulation Mode)</div>
-                <div class="log-entry">> Operation: ${fallback.details.operation}</div>
-                <div class="log-entry success">> Verification: ${fallback.details.verification}</div>
-            `;
+        .catch(err => {
+            outputEl.innerHTML += `<div class="log-entry danger">> ❌ Sandbox execution failed: ${escapeHtml(err.message || 'Server unreachable')}</div>`;
             outputEl.scrollTop = outputEl.scrollHeight;
         })
         .finally(() => {
@@ -2998,10 +3119,12 @@ function runAttack(attackType) {
             renderAttackLogs(data, attackType, consoleEl, badgeEl);
         })
         .catch(err => {
-            // Gracefully run realistic cryptographic simulation fallback so user never gets broken TypeError: Failed to fetch
-            console.warn(`Live server unreachable (${err}), running client-side test engine for ${attackType}`);
-            const simData = getSimulatedAttackData(attackType);
-            renderAttackLogs(simData, attackType, consoleEl, badgeEl);
+            consoleEl.innerHTML += `<div class="log-entry danger">> ❌ Attack Lab server call failed: ${escapeHtml(err.message || 'Unreachable')}</div>`;
+            if (badgeEl) {
+                badgeEl.textContent = 'SERVER ERROR';
+                badgeEl.style.color = 'var(--color-danger)';
+            }
+            isAttackRunning = false;
         });
 }
 
@@ -3033,9 +3156,9 @@ function renderAttackLogs(data, attackType, consoleEl, badgeEl) {
         finalDiv.style.marginTop = '8px';
         finalDiv.style.borderTop = '1px dashed rgba(255,255,255,0.15)';
         finalDiv.style.paddingTop = '6px';
-        finalDiv.innerHTML = `> 🎯 TEST: ${data.attack_name}<br>` +
-                             `> 📋 EXPECTED: ${data.expected || 'N/A'}<br>` +
-                             `> 🛡️ RESULT: ${data.result || 'Executed'}<br>` +
+        finalDiv.innerHTML = `> 🎯 TEST: ${escapeHtml(data.attack_name)}<br>` +
+                             `> 📋 EXPECTED: ${escapeHtml(data.expected || 'N/A')}<br>` +
+                             `> 🛡️ RESULT: ${escapeHtml(data.result || 'Executed')}<br>` +
                              `> 🔰 SECURITY STATUS: ${isBlocked ? '✅ ATTACK REJECTED & BLOCKED' : '❌ UNENCRYPTED BASELINE EXPOSED / VULNERABLE'}`;
 
         consoleEl.appendChild(finalDiv);
@@ -3154,7 +3277,7 @@ function viewAttackCode(attackType) {
         .then(res => res.json())
         .then(data => {
             if (title) {
-                title.innerHTML = `<i data-lucide="file-code-2" style="width:18px;height:18px;margin-right:6px;vertical-align:text-bottom;"></i> ${data.attack_name} — Python Code`;
+                title.innerHTML = `<i data-lucide="file-code-2" style="width:18px;height:18px;margin-right:6px;vertical-align:text-bottom;"></i> ${escapeHtml(data.attack_name)} — Python Code`;
                 if (window.lucide) lucide.createIcons();
             }
             if (code) code.textContent = data.code_snippet || "# Code snippet unavailable";
@@ -3163,7 +3286,7 @@ function viewAttackCode(attackType) {
         .catch(() => {
             // Local code fallback if backend unreachable
             if (title) {
-                title.innerHTML = `<i data-lucide="file-code-2" style="width:18px;height:18px;margin-right:6px;vertical-align:text-bottom;"></i> Python Backend Code — ${attackType.toUpperCase()}`;
+                title.innerHTML = `<i data-lucide="file-code-2" style="width:18px;height:18px;margin-right:6px;vertical-align:text-bottom;"></i> Python Backend Code — ${escapeHtml(attackType.toUpperCase())}`;
                 if (window.lucide) lucide.createIcons();
             }
             if (code) {
@@ -3247,9 +3370,15 @@ function setupBenchmarkControls() {
             .then(data => {
                 finalizeBenchmarkRun(data.benchmarks);
             })
-            .catch(() => {
-                // If backend offline or slow, finalize with measured baseline
-                finalizeBenchmarkRun(BASELINE_BENCHMARK_DATA);
+            .catch(err => {
+                if (progressBox) progressBox.style.display = 'none';
+                if (statusBadge) {
+                    statusBadge.textContent = `BENCHMARK FAILED (${err.message || 'Error'})`;
+                    statusBadge.style.color = 'var(--color-danger)';
+                }
+                runBtn.disabled = false;
+                runBtn.innerHTML = '<i data-lucide="zap" style="width:16px;height:16px;margin-right:6px;"></i> Run Full Benchmark Suite';
+                if (window.lucide) lucide.createIcons();
             });
     };
 
@@ -3741,8 +3870,10 @@ function drawWhatsAppQR() {
         rect(6, i, 1, 1, '#02040a');
     }
 
-    // Deterministic pseudo-random pattern derived from username
-    const seedStr = (currentUser ? currentUser.username : 'Praveen') + 'PQC_QUANTUM_ID_2026';
+    // Deterministic pattern derived from real public identity keys (ML-DSA + X25519)
+    const seedStr = currentUser
+        ? `${currentUser.username}|${currentUser.mldsa_public_b64 || ''}|${currentUser.x25519_public_b64 || ''}`
+        : 'UNAUTHENTICATED_KEY';
     let hash = 0;
     for (let i = 0; i < seedStr.length; i++) {
         hash = (hash * 31 + seedStr.charCodeAt(i)) & 0xffffffff;
@@ -3846,13 +3977,13 @@ function loadAuditLogs() {
                 const tr = document.createElement('tr');
                 const riskClass = (l.risk_level === 'HIGH' || l.risk_level === 'CRITICAL') ? 'critical' : 'secure';
                 tr.innerHTML = `
-                    <td style="font-size:0.75rem;">${new Date(l.timestamp).toLocaleString()}</td>
-                    <td style="font-weight:700;">${l.user}</td>
-                    <td>${l.action}</td>
-                    <td>${l.algorithm}</td>
-                    <td><span class="risk-badge ${l.result === 'SUCCESS' ? 'secure' : 'critical'}">${l.result}</span></td>
-                    <td><span class="risk-badge ${riskClass}">${l.risk_level}</span></td>
-                    <td style="font-size:0.8rem; color:var(--text-muted);">${l.details || '—'}</td>
+                    <td style="font-size:0.75rem;">${escapeHtml(new Date(l.timestamp).toLocaleString())}</td>
+                    <td style="font-weight:700;">${escapeHtml(l.user)}</td>
+                    <td>${escapeHtml(l.action)}</td>
+                    <td>${escapeHtml(l.algorithm)}</td>
+                    <td><span class="risk-badge ${l.result === 'SUCCESS' ? 'secure' : 'critical'}">${escapeHtml(l.result)}</span></td>
+                    <td><span class="risk-badge ${escapeHtml(riskClass)}">${escapeHtml(l.risk_level)}</span></td>
+                    <td style="font-size:0.8rem; color:var(--text-muted);">${escapeHtml(l.details || '—')}</td>
                 `;
                 tbody.appendChild(tr);
             });
@@ -3928,19 +4059,19 @@ function loadMyReports() {
                 const statusStyle = r.status === 'DISMISSED' ? 'background:rgba(255,255,255,0.06);color:var(--text-muted);' : '';
                 const shortDetails = r.details ? (r.details.length > 60 ? r.details.slice(0, 60) + '…' : r.details) : '—';
                 tr.innerHTML = `
-                    <td style="font-weight:700;color:var(--text-muted);">#${r.id}</td>
+                    <td style="font-weight:700;color:var(--text-muted);">#${Number(r.id) || 0}</td>
                     <td>
                         <div style="display:flex;align-items:center;gap:8px;">
                             <div style="width:28px;height:28px;border-radius:50%;background:var(--accent-gradient);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:0.75rem;flex-shrink:0;">
-                                ${(r.reported_username || '?')[0].toUpperCase()}
+                                ${escapeHtml((r.reported_username || '?')[0].toUpperCase())}
                             </div>
-                            <span style="font-weight:600;">${r.reported_username}</span>
+                            <span style="font-weight:600;">${escapeHtml(r.reported_username)}</span>
                         </div>
                     </td>
-                    <td style="font-size:0.82rem;">${r.reason}</td>
-                    <td style="font-size:0.78rem;color:var(--text-muted);max-width:180px;" title="${(r.details || '').replace(/"/g, '&quot;')}">${shortDetails}</td>
-                    <td><span class="risk-badge ${statusClass}" style="${statusStyle}">${r.status}</span></td>
-                    <td style="font-size:0.75rem;color:var(--text-muted);">${new Date(r.created_at).toLocaleString()}</td>
+                    <td style="font-size:0.82rem;">${escapeHtml(r.reason)}</td>
+                    <td style="font-size:0.78rem;color:var(--text-muted);max-width:180px;" title="${escapeHtml(r.details || '')}">${escapeHtml(shortDetails)}</td>
+                    <td><span class="risk-badge ${escapeHtml(statusClass)}" style="${statusStyle}">${escapeHtml(r.status)}</span></td>
+                    <td style="font-size:0.75rem;color:var(--text-muted);">${escapeHtml(new Date(r.created_at).toLocaleString())}</td>
                 `;
                 tbody.appendChild(tr);
             });
@@ -3957,7 +4088,10 @@ function loadNetworkStatus() {
         .then(res => res.json())
         .then(data => {
             const display = document.getElementById('lan-url-display');
-            if (display) display.innerHTML = `<a href="${data.lan_url}" target="_blank" style="color:var(--accent-cyan); font-family:var(--font-mono);">${data.lan_url}</a>`;
+            if (display && data && typeof data.lan_url === 'string' && /^https?:\/\//i.test(data.lan_url)) {
+                const safeHref = escapeHtml(data.lan_url);
+                display.innerHTML = `<a href="${safeHref}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-cyan); font-family:var(--font-mono);">${safeHref}</a>`;
+            }
         })
         .catch(() => {});
 }
@@ -3996,15 +4130,17 @@ function addPacketToTable(p) {
         : `<span class="risk-badge secure">SECURE CIPHERTEXT</span>`;
         
     tr.innerHTML = `
-        <td style="font-family:var(--font-mono); font-weight:700;">#${p.packet_id}</td>
-        <td style="font-size:0.75rem;">${p.timestamp ? new Date(p.timestamp).toLocaleTimeString() : ''}</td>
-        <td style="font-size:0.8rem;">${p.protocol || 'Socket.IO'}</td>
-        <td style="font-size:0.8rem; font-weight:600; color:var(--accent-cyan);">${p.mode || 'Hybrid'}</td>
-        <td style="font-family:var(--font-mono); font-size:0.75rem; color:${isUnenc ? 'var(--color-danger)' : 'var(--text-primary)'};">${p.ciphertext_preview || (p.full_ciphertext ? p.full_ciphertext.slice(0, 32) + '...' : '')}</td>
-        <td style="font-family:var(--font-mono); font-size:0.75rem;">${p.nonce ? p.nonce.slice(0, 10) + '...' : 'N/A'}</td>
+        <td style="font-family:var(--font-mono); font-weight:700;">#${Number(p.packet_id) || 0}</td>
+        <td style="font-size:0.75rem;">${escapeHtml(p.timestamp ? new Date(p.timestamp).toLocaleTimeString() : '')}</td>
+        <td style="font-size:0.8rem;">${escapeHtml(p.protocol || 'Socket.IO')}</td>
+        <td style="font-size:0.8rem; font-weight:600; color:var(--accent-cyan);">${escapeHtml(p.mode || 'Hybrid')}</td>
+        <td style="font-family:var(--font-mono); font-size:0.75rem; color:${isUnenc ? 'var(--color-danger)' : 'var(--text-primary)'};">${escapeHtml(p.ciphertext_preview || (p.full_ciphertext ? p.full_ciphertext.slice(0, 32) + '...' : ''))}</td>
+        <td style="font-family:var(--font-mono); font-size:0.75rem;">${escapeHtml(p.nonce ? p.nonce.slice(0, 10) + '...' : 'N/A')}</td>
         <td>${stateBadge}</td>
-        <td><button class="packet-inspect-btn" onclick="openPacketDetailModal('${p.packet_id}')"><i data-lucide="binary" style="width:12px;height:12px;"></i> Inspect</button></td>
+        <td><button class="packet-inspect-btn"><i data-lucide="binary" style="width:12px;height:12px;"></i> Inspect</button></td>
     `;
+    const inspectBtn = tr.querySelector('.packet-inspect-btn');
+    if (inspectBtn) inspectBtn.addEventListener('click', () => openPacketDetailModal(p.packet_id));
     tbody.insertBefore(tr, tbody.firstChild);
     if (tbody.children.length > 25) tbody.removeChild(tbody.lastChild);
     if (window.lucide) lucide.createIcons();
@@ -4023,8 +4159,8 @@ function openPacketDetailModal(packetId) {
     const kem = p.kem_algorithm || (mode.includes('Hybrid') ? 'ML-KEM-768 (NIST FIPS 203) + X25519 (ECDH)' : (mode.includes('PQC') ? 'ML-KEM-768 (NIST FIPS 203)' : (mode.includes('Classical') ? 'RSA-2048' : 'X25519')));
     const bulkCipher = p.bulk_cipher || (isUnenc ? 'None (Raw Plaintext HTTP Traffic)' : 'AES-256-GCM (NIST SP 800-38D with Polyval Tag)');
     const sig = p.sig_algorithm || (p.signature_type ? `${p.signature_type} (NIST FIPS 204)` : (isUnenc ? 'None' : 'ML-DSA-65 (NIST FIPS 204)'));
-    const plaintext = p.plaintext_content || p.message || '(Live encrypted conversation message)';
-    const ciphertext = p.full_ciphertext || p.ciphertext_preview || (isUnenc ? '[PLAINTEXT WIRETAP LEAK]' : '7xK9...Encrypted');
+    const plaintext = p.plaintext_content || '(Encrypted — Zero Plaintext Stored in Telemetry)';
+    const ciphertext = p.full_ciphertext || p.ciphertext_preview || (isUnenc ? '[PLAINTEXT WIRETAP LEAK]' : 'Encrypted');
     
     body.innerHTML = `
         <!-- Cryptographic Transformation Flow Diagram -->
@@ -4068,16 +4204,16 @@ function openPacketDetailModal(packetId) {
                     <span class="badge ${isUnenc ? 'danger' : 'safe'}" style="font-size:0.65rem;">${isUnenc ? 'EXPOSED' : 'CONFIDENTIAL'}</span>
                 </div>
                 <div class="packet-data-text" style="color:${isUnenc ? '#ef4444' : '#10b981'}; font-weight:600;">
-                    ${plaintext}
+                    ${escapeHtml(plaintext)}
                 </div>
             </div>
             <div class="packet-data-box">
                 <div class="packet-data-header">
                     <span style="color:${isUnenc ? '#ef4444' : '#38bdf8'};"><i data-lucide="${isUnenc ? 'alert-triangle' : 'lock'}" style="width:14px;height:14px;margin-right:4px;"></i> Network Wire Scrambled Payload (Ciphertext)</span>
-                    <span class="badge ${isUnenc ? 'danger' : 'safe'}" style="font-size:0.65rem;">${isUnenc ? 'LEAKED' : 'UNBREAKABLE'}</span>
+                    <span class="badge ${isUnenc ? 'danger' : 'safe'}" style="font-size:0.65rem;">${isUnenc ? 'LEAKED' : 'PROTECTED'}</span>
                 </div>
                 <div class="packet-data-text" style="color:var(--text-main);">
-                    ${ciphertext}
+                    ${escapeHtml(ciphertext)}
                 </div>
             </div>
         </div>
@@ -4200,8 +4336,8 @@ function showBottomToast(title, message, type = 'warning', duration = 4000) {
             <i data-lucide="${iconName}" style="width:18px;height:18px;"></i>
         </div>
         <div class="toast-body">
-            <div class="toast-title">${title}</div>
-            <div class="toast-message">${message}</div>
+            <div class="toast-title">${escapeHtml(title)}</div>
+            <div class="toast-message">${escapeHtml(message)}</div>
         </div>
     `;
 

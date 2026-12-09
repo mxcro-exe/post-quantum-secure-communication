@@ -44,15 +44,39 @@ def ensure_port_free(port):
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
-    ensure_port_free(port)
+    host = os.environ.get('HOST', '127.0.0.1')
+    debug_enabled = os.environ.get('FLASK_DEBUG', '').strip().lower() in ('1', 'true', 'yes')
+    if debug_enabled and os.environ.get('FLASK_ENV', '').lower() == 'production':
+        raise RuntimeError('FLASK_DEBUG=true is forbidden when FLASK_ENV=production.')
+
+    if os.environ.get('KILL_EXISTING_PORT', '').strip().lower() == 'true':
+        ensure_port_free(port)
+
+    ssl_cert = os.environ.get('SSL_CERT_FILE', '').strip()
+    ssl_key = os.environ.get('SSL_KEY_FILE', '').strip()
+    ssl_context = (ssl_cert, ssl_key) if (ssl_cert and ssl_key) else None
+
     lan_ip = get_local_ip()
-    
+    scheme = 'https' if ssl_context else 'http'
+
     print("\n" + "=" * 65)
     print("      POST-QUANTUM CRYPTOGRAPHY (PQC) PLATFORM SERVER      ")
     print("=" * 65)
-    print(f"  [+] Local Access:  http://localhost:{port}")
-    print(f"  [+] LAN/Wi-Fi IP:  http://{lan_ip}:{port} (Connect Phones/Tablets)")
-    print(f"  [+] Crypto Mode:   PQC (ML-KEM-768 / ML-DSA-65 / AES-256-GCM)")
+    print(f"  [+] Local Access:  {scheme}://{host}:{port}")
+    print(f"  [+] LAN/Wi-Fi IP:  {scheme}://{lan_ip}:{port}")
+    print(f"  [+] Crypto Mode:   Triple-Hybrid PQC (ML-KEM-1024 / ML-DSA-87 / SLH-DSA)")
+    print(f"  [+] Debug Mode:    {debug_enabled}")
     print("=" * 65 + "\n")
-    
-    socketio.run(app, host='0.0.0.0', port=port, debug=True)
+
+    allow_werkzeug = (
+        os.environ.get('FLASK_ENV', 'development').lower() != 'production'
+        or os.environ.get('ALLOW_WERKZEUG_WSGI', '').strip().lower() == 'true'
+    )
+    socketio.run(
+        app,
+        host=host,
+        port=port,
+        debug=debug_enabled,
+        ssl_context=ssl_context,
+        allow_unsafe_werkzeug=allow_werkzeug,
+    )

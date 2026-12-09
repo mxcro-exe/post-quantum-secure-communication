@@ -5,11 +5,12 @@ echo  ==================================================================
 echo     STARTING POST-QUANTUM SECURE COMMUNICATION PLATFORM          
 echo  ==================================================================
 echo.
-powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort 5000 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }" >nul 2>&1
-echo   [+] Port 5000 is ready.
-echo   [!] Note: Mobile devices can connect via your LAN/Wi-Fi IP.
+echo   [+] Preparing QUANT Server on port 5000...
+echo   [!] Note: Devices on your Wi-Fi can connect via your LAN IP.
 echo.
 cd /d "%~dp0"
+set FLASK_ENV=development
+set FLASK_DEBUG=false
 python run.py
 echo.
 echo  Server stopped. Press any key to close...
