@@ -29,11 +29,14 @@ services:
       SESSION_COOKIE_SAMESITE: Strict
       TRUSTED_PROXY_COUNT: "1"
       ALLOW_PYTHON_ASCON_FALLBACK: "false"
-      REDIS_URL: "redis://:${REDIS_PASSWORD}@quant_redis:6379/0"
+      DATABASE_URL: "postgresql+psycopg://quant:${POSTGRES_PASSWORD}@quant_postgres:5432/quant_pqc"
+      REDIS_URL: "${REDIS_URL:-redis://:${REDIS_PASSWORD}@quant_redis:6379/0}"
     volumes:
       - quant_instance:/app/instance
       - quant_logs:/app/logs
     depends_on:
+      quant_postgres:
+        condition: service_healthy
       quant_redis:
         condition: service_healthy
     networks:
@@ -44,10 +47,29 @@ services:
       timeout: 5s
       retries: 3
 
+  quant_postgres:
+    image: postgres:16-alpine
+    container_name: quant_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: quant
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+      POSTGRES_DB: quant_pqc
+    volumes:
+      - quant_pg_data:/var/lib/postgresql/data
+    networks:
+      - quant_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U quant -d quant_pqc"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+
   quant_redis:
     image: redis:7.4-alpine
     container_name: quant_redis
     restart: unless-stopped
+    # Note: quant_redis runs strictly inside `internal: true` quant_internal network. For TLS (`rediss://`), mount certs and pass `--tls-port`.
     command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}", "--appendonly", "yes", "--save", "60", "1"]
     volumes:
       - quant_redis_data:/data
@@ -79,6 +101,7 @@ services:
 volumes:
   quant_instance:
   quant_logs:
+  quant_pg_data:
   quant_redis_data:
 
 networks:

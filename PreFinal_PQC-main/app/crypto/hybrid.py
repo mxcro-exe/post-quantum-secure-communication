@@ -227,7 +227,10 @@ def composite_verify(
         if env.get("v") != "composite-v2":
             return False
         mldsa_sig = base64.b64decode(env["mldsa"])
-        mldsa_alg = env.get("mldsa_alg", "ML-DSA-87")
+        expected_alg = {1312: "ML-DSA-44", 1952: "ML-DSA-65", 2592: "ML-DSA-87"}.get(len(mldsa_pub), "ML-DSA-87")
+        mldsa_alg = env.get("mldsa_alg") or expected_alg
+        if mldsa_alg != expected_alg:
+            return False
         if not pqc_sig_verify(mldsa_pub, data, mldsa_sig, alg=mldsa_alg):
             return False
 

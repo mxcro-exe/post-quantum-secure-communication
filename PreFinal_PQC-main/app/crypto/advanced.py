@@ -267,6 +267,8 @@ class KeyCustodyProvider:
         if not wrapped or not wrapped.startswith("ENC:v2:"):
             return wrapped.encode("utf-8")
         parts = wrapped.split(":")
+        if len(parts) != 6 or parts[2] not in ("dual", "kms"):
+            raise ValueError("Malformed KMS custody envelope format.")
         aad = f"quant-custody-u{user_id}".encode("utf-8")
         mode = parts[2]
         if mode == "dual":
@@ -274,7 +276,10 @@ class KeyCustodyProvider:
                 raise PermissionError("User key-encryption-key required to unwrap dual-protected secret.")
             _, _, _, outer_b64, iv2, tag2 = parts
             inner_str = decrypt_aes_gcm(user_kek, outer_b64, iv2, tag2, aad + b"-usr").decode("utf-8")
-            inner_b64, iv1, tag1 = inner_str.split(":")
+            inner_parts = inner_str.split(":")
+            if len(inner_parts) != 3:
+                raise ValueError("Malformed inner KMS envelope.")
+            inner_b64, iv1, tag1 = inner_parts
             return decrypt_aes_gcm(self._kek, inner_b64, iv1, tag1, aad)
         _, _, _, inner_b64, iv1, tag1 = parts
         return decrypt_aes_gcm(self._kek, inner_b64, iv1, tag1, aad)

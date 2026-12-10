@@ -24,6 +24,7 @@ from limits.strategies import MovingWindowRateLimiter
 from app.crypto.advanced import KeyCustodyProvider
 from app.crypto.entropy import best_effort_zeroize
 from app.models import AuditLog, User, UserKeyVersion, db
+from sqlalchemy.exc import OperationalError
 
 USERNAME_PATTERN = re.compile(r"^[a-z0-9_.-]{2,32}$")
 
@@ -41,15 +42,16 @@ _AUDIT_WRITE_LOCK = threading.Lock()
 
 
 def get_custody_provider() -> KeyCustodyProvider:
-    secret = current_app.config["SECRET_KEY"]
+    secret = current_app.config.get("QUANT_KMS_MASTER_KEY") or current_app.config["SECRET_KEY"]
     secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
-    return KeyCustodyProvider(secret_bytes)
+    domain_key = hashlib.sha3_512(b"quant-kms-master-v3|" + secret_bytes).digest()[:32]
+    return KeyCustodyProvider(domain_key)
 
 
 def _audit_hmac_key() -> bytes:
-    secret = current_app.config["SECRET_KEY"]
+    secret = current_app.config.get("QUANT_AUDIT_HMAC_KEY") or current_app.config["SECRET_KEY"]
     secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
-    return hashlib.sha3_512(b"quant-audit-hmac-signing-v2|" + secret_bytes).digest()
+    return hashlib.sha3_512(b"quant-audit-hmac-signing-v3|" + secret_bytes).digest()
 
 
 def _get_rate_limiter() -> MovingWindowRateLimiter:
@@ -186,7 +188,13 @@ def cache_unlocked_user_keys(user: User, user_kek: bytes | None = None) -> dict[
     }
     unwrapped = _unwrap_bundle_fields(fields, user.id, eff_kek)
 
+    now = time.time()
     with _UNLOCKED_KEYS_LOCK:
+        # Opportunistically sweep expired entries so long-running processes stay bounded
+        if len(_UNLOCKED_USER_KEYS) > 500:
+            expired_uids = [uid for uid, (ts, _) in _UNLOCKED_USER_KEYS.items() if ts < now]
+            for euid in expired_uids:
+                _zeroize_user_cache_entry_locked(euid)
         _zeroize_user_cache_entry_locked(user.id)
         _UNLOCKED_USER_KEYS[user.id] = (exp, unwrapped)
         if eff_kek:
@@ -278,34 +286,43 @@ def record_audit_event(
     Uses `_AUDIT_WRITE_LOCK` + `with_for_update()` (when supported) to prevent concurrent chain forks.
     """
     with _AUDIT_WRITE_LOCK:
-        query = AuditLog.query.order_by(AuditLog.id.desc())
-        if db.engine.dialect.name != "sqlite":
-            query = query.with_for_update()
-        last = query.first()
-        prev_hash = last.entry_hash if last and last.entry_hash else ("0" * 64)
-        ts = datetime.utcnow()
-        entry_hash = compute_audit_entry_hash(
-            prev_hash, user_id, action, algorithm, mode, result, details, ts.isoformat()
-        )
-        entry_sig = compute_audit_entry_sig(entry_hash)
-        entry = AuditLog(
-            user_id=user_id,
-            action=action,
-            algorithm=algorithm,
-            mode=mode,
-            result=result,
-            risk_level=risk_level,
-            details=details,
-            ip_address=ip_address,
-            prev_hash=prev_hash,
-            entry_hash=entry_hash,
-            entry_sig=entry_sig,
-            timestamp=ts,
-        )
-        db.session.add(entry)
-        if commit:
-            db.session.commit()
-        return entry
+        attempts = 3 if commit else 1
+        for attempt in range(attempts):
+            query = AuditLog.query.order_by(AuditLog.id.desc())
+            if db.engine.dialect.name != "sqlite":
+                query = query.with_for_update()
+            last = query.first()
+            prev_hash = last.entry_hash if last and last.entry_hash else ("0" * 64)
+            ts = datetime.utcnow()
+            entry_hash = compute_audit_entry_hash(
+                prev_hash, user_id, action, algorithm, mode, result, details, ts.isoformat()
+            )
+            entry_sig = compute_audit_entry_sig(entry_hash)
+            entry = AuditLog(
+                user_id=user_id,
+                action=action,
+                algorithm=algorithm,
+                mode=mode,
+                result=result,
+                risk_level=risk_level,
+                details=details,
+                ip_address=ip_address,
+                prev_hash=prev_hash,
+                entry_hash=entry_hash,
+                entry_sig=entry_sig,
+                timestamp=ts,
+            )
+            db.session.add(entry)
+            if not commit:
+                return entry
+            try:
+                db.session.commit()
+                return entry
+            except OperationalError:
+                db.session.rollback()
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
 
 
 def verify_audit_chain() -> tuple[bool, int]:
@@ -354,15 +371,32 @@ _SECURITY_ANOMALIES: dict[str, list[float]] = {}
 _QUARANTINED_IPS: dict[str, float] = {}
 
 
+_MAX_TRACKED_IPS = 10000
+
+
 def record_security_anomaly(ip_address: str | None, category: str, weight: int = 1) -> int:
     """
     Records suspicious security events (401/403/429, tamper, replay, downgrade, traversal).
-    Auto-quarantines abusive IPs if anomaly score hits threshold (>= 25 in 5 minutes).
+    Auto-quarantines abusive IPs if anomaly score hits threshold (>= 25 in 5 minutes) and caps memory growth.
     """
     ip = (ip_address or "unknown").strip() or "unknown"
     now = time.time()
     cutoff = now - 300.0
     with _ANON_SCORE_LOCK:
+        # Periodically prune stale IP telemetry to prevent unbounded memory exhaustion
+        if len(_SECURITY_ANOMALIES) >= _MAX_TRACKED_IPS:
+            stale_ips = [k for k, ts_list in _SECURITY_ANOMALIES.items() if not any(t >= cutoff for t in ts_list)]
+            for sk in stale_ips:
+                _SECURITY_ANOMALIES.pop(sk, None)
+            while len(_SECURITY_ANOMALIES) >= _MAX_TRACKED_IPS:
+                _SECURITY_ANOMALIES.pop(next(iter(_SECURITY_ANOMALIES)))
+        if len(_QUARANTINED_IPS) >= _MAX_TRACKED_IPS:
+            expired_q = [k for k, exp_ts in _QUARANTINED_IPS.items() if exp_ts < now]
+            for qk in expired_q:
+                _QUARANTINED_IPS.pop(qk, None)
+            while len(_QUARANTINED_IPS) >= _MAX_TRACKED_IPS:
+                _QUARANTINED_IPS.pop(next(iter(_QUARANTINED_IPS)))
+
         events = [ts for ts in _SECURITY_ANOMALIES.get(ip, []) if ts >= cutoff]
         events.extend([now] * max(1, int(weight)))
         _SECURITY_ANOMALIES[ip] = events

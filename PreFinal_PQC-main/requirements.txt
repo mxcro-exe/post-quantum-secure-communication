@@ -6,6 +6,8 @@ Flask-Cors==6.0.5
 Flask-SocketIO==5.6.1
 Flask-SQLAlchemy==3.1.1
 SQLAlchemy==2.0.35
+psycopg==3.3.10
+psycopg-binary==3.3.10
 Werkzeug==3.1.9
 Jinja2==3.1.6
 MarkupSafe==3.0.3
@@ -20,6 +22,7 @@ liboqs-python==0.16.0
 ascon==0.0.9
 
 python-dotenv==1.2.3
+redis==8.2.0
 python-socketio==5.16.4
 python-engineio==4.14.0
 simple-websocket==1.1.0

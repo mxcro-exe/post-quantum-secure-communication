@@ -41,6 +41,7 @@ def _auto_migrate_sqlite(app: Flask) -> None:
             "e2ee_public_bundle_json": col_text,
             "mfa_enabled": "BOOLEAN DEFAULT 0",
             "mfa_secret_wrapped": col_text,
+            "last_totp_step": "INTEGER DEFAULT 0",
             "failed_logins": "INTEGER DEFAULT 0",
             "locked_until": "DATETIME",
         },
@@ -103,11 +104,13 @@ def is_allowed_origin(origin: str | None, allowed_origins: list[str], host_origi
         return False
 
 
-def create_app(test_config: dict | None = None) -> Flask:
+def create_app(test_config: dict | str | None = None) -> Flask:
     app = Flask(__name__)
     app.config.from_object(Config)
-    if test_config:
+    if isinstance(test_config, dict):
         app.config.update(test_config)
+    elif isinstance(test_config, str) and test_config.strip():
+        app.config["ENV"] = test_config.strip().lower()
 
     proxy_count = int(app.config.get("TRUSTED_PROXY_COUNT", 0) or 0)
     if proxy_count > 0:
@@ -152,6 +155,11 @@ def create_app(test_config: dict | None = None) -> Flask:
             if req_host not in {h.lower() for h in trusted_hosts}:
                 return jsonify({"error": "Untrusted Host header rejected."}), 400
 
+        if request.method in ("POST", "PUT", "PATCH") and request.is_json:
+            parsed_json = request.get_json(silent=True)
+            if parsed_json is not None and not isinstance(parsed_json, dict):
+                return jsonify({"error": "JSON request body must be a JSON object."}), 400
+
         waf_ok, waf_reason, waf_weight = inspect_incoming_request(request)
         if not waf_ok:
             record_security_anomaly(request.remote_addr, f"waf_{waf_reason}", weight=waf_weight)
@@ -170,15 +178,19 @@ def create_app(test_config: dict | None = None) -> Flask:
             if request.path in ("/auth/login", "/auth/register"):
                 return None
 
-            if request.path.startswith("/api/attack/") or request.path in (
-                "/api/crypto/test_primitive",
-                "/api/benchmarks/run",
+            # Allow unauthenticated pre-login sandbox/benchmark demos only when no session user exists
+            if "user_id" not in session and (
+                request.path.startswith("/api/attack/")
+                or request.path in ("/api/crypto/test_primitive", "/api/benchmarks/run")
             ):
                 return None
 
             token = request.headers.get("X-CSRF-Token")
             expected = session.get("csrf_token")
-            if expected and (not token or not secrets.compare_digest(str(token), str(expected))):
+            if "user_id" in session:
+                if not expected or not token or not secrets.compare_digest(str(token), str(expected)):
+                    return jsonify({"error": "CSRF validation failed."}), 403
+            elif expected and (not token or not secrets.compare_digest(str(token), str(expected))):
                 return jsonify({"error": "CSRF validation failed."}), 403
         return None
 

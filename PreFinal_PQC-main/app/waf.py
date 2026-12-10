@@ -61,13 +61,13 @@ _DISALLOWED_ARCHIVE_EXTS = {
 
 
 def _scan_text_value(val: str) -> str | None:
-    if len(val) > 65536:
-        return None
-    if _TRAVERSAL_RE.search(val):
+    # Scan bounded head+tail windows so >64KB payloads cannot bypass WAF or trigger ReDoS
+    scan_target = val[:131072] + "\n" + val[-16384:] if len(val) > 147456 else val
+    if _TRAVERSAL_RE.search(scan_target):
         return "PATH_TRAVERSAL_OR_JNDI"
-    if _SQLI_RE.search(val):
+    if _SQLI_RE.search(scan_target):
         return "SQL_INJECTION"
-    if _XSS_SSTI_RE.search(val):
+    if _XSS_SSTI_RE.search(scan_target):
         return "XSS_OR_SSTI"
     return None
 
@@ -148,14 +148,20 @@ def scan_upload_for_malware(filename: str, raw_bytes: bytes, strict_magic: bool 
     if head.startswith(b"#!"):
         return "Blocked script payload (Unix shebang header detected)."
 
-    # Enforce strict image/PDF magic headers in production (and when strict_magic=True)
+    # Enforce strict image/PDF/compressed magic headers in production and testing
     if strict_magic:
         if ext == "png" and not head.startswith(b"\x89PNG\r\n\x1a\n"):
             return "File content does not match PNG magic header."
         if ext in ("jpg", "jpeg") and not head.startswith(b"\xff\xd8\xff"):
             return "File content does not match JPEG magic header."
+        if ext == "webp" and not (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"):
+            return "File content does not match WEBP magic header."
         if ext == "pdf" and not head.startswith(b"%PDF-"):
             return "File content does not match PDF magic header."
+        if ext == "gz" and not head.startswith(b"\x1f\x8b"):
+            return "File content does not match GZIP magic header."
+        if ext == "tar" and not (len(raw_bytes) >= 263 and raw_bytes[257:262] == b"ustar"):
+            return "File content does not match TAR (ustar) magic header."
 
     # Validate archive formats and block dangerous executables inside ZIP containers
     if ext == "zip" or (strict_magic and ext in ("docx", "xlsx", "pptx")):

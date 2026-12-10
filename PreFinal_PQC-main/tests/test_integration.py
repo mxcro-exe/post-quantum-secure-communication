@@ -54,7 +54,7 @@ class TestPlatformIntegration(unittest.TestCase):
         self.assertTrue(res.json['signature_verified'])
         
         # 5. File Upload & Encryption
-        test_file_content = b"Confidential dataset stream for AES-GCM per-file key test."
+        test_file_content = b"%PDF-1.7\nConfidential dataset stream for AES-GCM per-file key test."
         file_data = {
             'file': (io.BytesIO(test_file_content), 'test_report.pdf')
         }

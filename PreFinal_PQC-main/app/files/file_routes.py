@@ -191,7 +191,7 @@ def upload_file():
     if len(raw_bytes) > MAX_FILE_SIZE:
         return jsonify({"error": f"File exceeds maximum size limit of {MAX_FILE_SIZE // (1024 * 1024)} MB."}), 400
 
-    strict_magic = (not current_app.config.get("TESTING")) or bool(current_app.config.get("STRICT_MAGIC_HEADERS", False))
+    strict_magic = bool(current_app.config.get("STRICT_MAGIC_HEADERS", True))
     malware_err = scan_upload_for_malware(filename, raw_bytes, strict_magic=strict_magic)
     if malware_err:
         record_security_anomaly(request.remote_addr, "malware_upload", weight=10)
@@ -227,33 +227,43 @@ def upload_file():
     storage_path = _atomic_write_blob(uploads_dir, base64.b64decode(ciphertext_b64))
     wrapped_file_key, key_ver = _wrap_file_dek(user, file_key, assoc_data)
 
-    attachment = Attachment(
-        owner_id=user_id,
-        filename=filename,
-        file_type=sanitize_mime_type(filename),
-        file_size=len(raw_bytes),
-        storage_path=storage_path,
-        encrypted_file_key=wrapped_file_key,
-        key_version=key_ver,
-        iv=iv_b64,
-        auth_tag=tag_b64,
-        sha3_digest=sha3_digest,
-    )
-    db.session.add(attachment)
-    db.session.flush()
+    try:
+        attachment = Attachment(
+            owner_id=user_id,
+            filename=filename,
+            file_type=sanitize_mime_type(filename),
+            file_size=len(raw_bytes),
+            storage_path=storage_path,
+            encrypted_file_key=wrapped_file_key,
+            key_version=key_ver,
+            iv=iv_b64,
+            auth_tag=tag_b64,
+            sha3_digest=sha3_digest,
+        )
+        db.session.add(attachment)
+        db.session.flush()
 
-    record_audit_event(
-        user_id=user_id,
-        action="FILE_ENCRYPT_UPLOAD",
-        algorithm=algo_name,
-        mode="HYBRID-VAULT",
-        result="SUCCESS",
-        risk_level="LOW",
-        details=f"File '{filename}' ({len(raw_bytes)} bytes, kv{key_ver}) encrypted and stored atomically.",
-        ip_address=request.remote_addr,
-        commit=False,
-    )
-    db.session.commit()
+        record_audit_event(
+            user_id=user_id,
+            action="FILE_ENCRYPT_UPLOAD",
+            algorithm=algo_name,
+            mode="HYBRID-VAULT",
+            result="SUCCESS",
+            risk_level="LOW",
+            details=f"File '{filename}' ({len(raw_bytes)} bytes, kv{key_ver}) encrypted and stored atomically.",
+            ip_address=request.remote_addr,
+            commit=False,
+        )
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        if os.path.exists(storage_path):
+            try:
+                os.remove(storage_path)
+            except OSError:
+                pass
+        current_app.logger.exception("Vault file metadata persistence failed; orphan blob cleaned.")
+        return jsonify({"error": "Failed to persist encrypted file metadata."}), 500
 
     return jsonify({
         "message": "File uploaded and encrypted successfully.",
@@ -266,10 +276,10 @@ def list_files():
     if "user_id" not in session:
         return jsonify({"error": "Unauthorized."}), 401
     user_id = session["user_id"]
-    if session.get("role") == "admin":
-        files = Attachment.query.order_by(Attachment.timestamp.desc()).all()
-    else:
-        files = Attachment.query.filter_by(owner_id=user_id).order_by(Attachment.timestamp.desc()).all()
+    limit = min(max(request.args.get("limit", default=100, type=int) or 100, 1), 200)
+    offset = max(request.args.get("offset", default=0, type=int) or 0, 0)
+    query = Attachment.query if session.get("role") == "admin" else Attachment.query.filter_by(owner_id=user_id)
+    files = query.order_by(Attachment.timestamp.desc()).limit(limit).offset(offset).all()
     return jsonify([f.to_dict() for f in files]), 200
 
 
@@ -390,8 +400,9 @@ def download_file(file_id: int):
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         return resp
-    except Exception as exc:
-        return jsonify({"error": f"Failed to decrypt and download file: {exc}"}), 500
+    except Exception:
+        current_app.logger.exception("Vault file decrypt/download failed for file_id=%s.", file_id)
+        return jsonify({"error": "Failed to decrypt and download file."}), 500
 
 
 @files_bp.route("/delete/<int:file_id>", methods=["DELETE", "POST"])

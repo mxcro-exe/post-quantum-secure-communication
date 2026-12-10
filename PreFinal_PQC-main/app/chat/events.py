@@ -127,6 +127,8 @@ def _advance_pq_ratchet_if_due(
     hist = session_key_history.setdefault((sender_id, receiver_id), [])
     if current_key not in hist:
         hist.append(current_key)
+    if len(hist) > 12:
+        del hist[:-12]
     session_key_history[(receiver_id, sender_id)] = list(hist)
     active_session_keys[(sender_id, receiver_id)] = new_root
     active_session_keys[(receiver_id, sender_id)] = new_root
@@ -338,6 +340,13 @@ def handle_initiate_handshake(data):
     if hasattr(request, "sid"):
         register_user_socket(sender_id, request.sid)
 
+    # Prune stale/expired handshakes to bound in-memory state under flood conditions
+    now_dt = datetime.utcnow()
+    for hk in [k for k, hv in pending_handshakes.items() if hv.get("expires_at") and hv["expires_at"] < now_dt]:
+        pending_handshakes.pop(hk, None)
+    if len(pending_handshakes) >= 5000:
+        pending_handshakes.pop(next(iter(pending_handshakes)), None)
+
     nonce = secure_random_bytes(16, context=b"handshake-nonce")
     pending_handshakes[(sender_id, peer_id)] = {
         "mode": mode,
@@ -362,10 +371,11 @@ def handle_initiate_handshake(data):
         [sender_id, peer_id],
     )
 
+    from app.api.routes import _mask_external_email
     emit_to_user(peer_id, "handshake_request_received", {
         "initiator_id": sender_id,
         "initiator_username": sender.username,
-        "initiator_email": sender.email,
+        "initiator_email": _mask_external_email(sender.email),
         "mode": mode,
         "nist_level": nist_level,
         "kem_alg": kem_alg,
@@ -410,6 +420,16 @@ def handle_accept_handshake(data):
     responder = db.session.get(User, responder_id)
     if not initiator or not responder:
         emit_to_user(responder_id, "handshake_failed", {"error": "User record not found."})
+        return
+
+    block_check = UserChatPreference.query.filter(
+        db.or_(
+            db.and_(UserChatPreference.user_id == initiator_id, UserChatPreference.peer_id == responder_id, UserChatPreference.is_blocked.is_(True)),
+            db.and_(UserChatPreference.user_id == responder_id, UserChatPreference.peer_id == initiator_id, UserChatPreference.is_blocked.is_(True)),
+        )
+    ).first()
+    if block_check:
+        emit_to_user(responder_id, "handshake_failed", {"error": "Handshake blocked: Communication with this user is blocked."})
         return
 
     try:
@@ -518,6 +538,8 @@ def handle_accept_handshake(data):
         active_session_keys[(responder_id, initiator_id)] = derived_session_key
         session_key_history.setdefault((initiator_id, responder_id), []).append(derived_session_key)
         session_key_history.setdefault((responder_id, initiator_id), []).append(derived_session_key)
+        del session_key_history[(initiator_id, responder_id)][:-12]
+        del session_key_history[(responder_id, initiator_id)][:-12]
 
         persist_session_key(
             initiator_id,
@@ -529,9 +551,8 @@ def handle_accept_handshake(data):
         )
 
         # Reset sliding anti-replay window only on fresh authenticated handshake establishment
-        from app.models import ReplayWindowState
         for sk in (f"dm:{initiator_id}:{responder_id}", f"dm:{responder_id}:{initiator_id}"):
-            ReplayWindowState.query.filter_by(scope_key=sk).delete()
+            SlidingReplayWindow.reset_scope(sk)
         session_sequences[(initiator_id, responder_id)] = set()
         session_sequences[(responder_id, initiator_id)] = set()
 
@@ -584,10 +605,12 @@ def handle_accept_handshake(data):
             "kem_alg": kem_alg,
             "hash": session_hash,
         })
-    except Exception as exc:
-        err_msg = f"Handshake acceptance failed: {exc}"
-        emit_to_user(initiator_id, "handshake_failed", {"error": err_msg})
-        emit_to_user(responder_id, "handshake_failed", {"error": err_msg})
+    except Exception:
+        db.session.rollback()
+        if current_app:
+            current_app.logger.exception("Handshake acceptance failed (%s <-> %s).", initiator_id, responder_id)
+        emit_to_user(initiator_id, "handshake_failed", {"error": "Handshake acceptance failed."})
+        emit_to_user(responder_id, "handshake_failed", {"error": "Handshake acceptance failed."})
 
 
 @socketio.on("decline_handshake")
@@ -699,6 +722,22 @@ def handle_send_message(data):
 
     # Zero-Knowledge Client-Side E2EE relay path (server never inspects or decrypts plaintext)
     if is_e2ee:
+        if receiver_id == sender_id or not db.session.get(User, receiver_id):
+            emit("error", {"message": "Recipient user not found."})
+            return
+        if (
+            len(str(encrypted_payload)) > 262144
+            or len(str(signature_b64)) > 16384
+            or len(str(iv)) > 128
+            or len(str(auth_tag)) > 128
+        ):
+            emit("error", {"message": "Encrypted payload exceeds maximum frame bounds."})
+            return
+        strict_pqc = current_app.config.get("SECURITY_POLICY") == "STRICT_PQC" and not current_app.config.get("ALLOW_LEGACY_DEMO", False)
+        if strict_pqc and (mode == "Classical" or signature_type == "RSA"):
+            record_security_anomaly(getattr(request, "remote_addr", None), "e2ee_downgrade", weight=5)
+            emit("attack_detected", {"attack_type": "Downgrade Blocked", "details": "Classical RSA-only E2EE blocked by STRICT_PQC."})
+            return
         SlidingReplayWindow.record_valid(replay_scope, sequence_number)
         db_msg = Message(
             sender_id=sender_id,
@@ -730,6 +769,19 @@ def handle_send_message(data):
         }
         emit_to_user(receiver_id, "receive_message", payload)
         emit_to_user(sender_id, "message_sent", payload)
+        return
+
+    if receiver_id == sender_id or not db.session.get(User, receiver_id):
+        emit("error", {"message": "Recipient user not found."})
+        return
+    if len(str(encrypted_payload)) > 262144 or len(str(signature_b64)) > 16384:
+        emit("error", {"message": "Message payload exceeds maximum size limits."})
+        return
+
+    strict_pqc = current_app.config.get("SECURITY_POLICY") == "STRICT_PQC" and not current_app.config.get("ALLOW_LEGACY_DEMO", False)
+    if strict_pqc and (mode == "Classical" or signature_type == "RSA"):
+        record_security_anomaly(getattr(request, "remote_addr", None), "sig_downgrade", weight=5)
+        emit("attack_detected", {"attack_type": "Signature Downgrade Blocked", "details": "Classical/RSA signatures blocked under STRICT_PQC policy."})
         return
 
     session_key = active_session_keys.get((sender_id, receiver_id)) or active_session_keys.get((receiver_id, sender_id))
@@ -900,8 +952,11 @@ def handle_send_message(data):
             details=f"{sender.username} → User#{receiver_id} | Seq #{sequence_number}",
             ip_address=getattr(request, "remote_addr", "N/A"),
         )
-    except Exception as exc:
-        emit("error", {"message": f"Message processing failed: {exc}"})
+    except Exception:
+        db.session.rollback()
+        if current_app:
+            current_app.logger.exception("DM message processing failed.")
+        emit("error", {"message": "Message processing failed."})
 
 
 @socketio.on("create_group")
@@ -909,11 +964,16 @@ def handle_create_group(data):
     admin_id = resolve_user_id(data, getattr(request, "sid", None))
     if not admin_id:
         return
-    group_name = str((data or {}).get("name", "")).strip()
-    member_ids = (data or {}).get("members", [])
+    payload = data if isinstance(data, dict) else {}
+    group_name = str(payload.get("name", "")).strip()
+    raw_members = payload.get("members", [])
     if not group_name:
         emit("error", {"message": "Group name is required."})
         return
+    if not isinstance(raw_members, list):
+        emit("error", {"message": "members must be a list of user IDs."})
+        return
+    member_ids = raw_members[:100]
 
     group_key = generate_file_encryption_key()
     wrapped_key = get_custody_provider().wrap_secret(group_key, admin_id)
@@ -926,8 +986,10 @@ def handle_create_group(data):
     for m_id in member_ids:
         m_id_int = safe_int(m_id)
         if m_id_int and m_id_int != admin_id and db.session.get(User, m_id_int):
-            db.session.add(GroupMember(group_id=group.id, user_id=m_id_int))
-            added_members.append(m_id_int)
+            blocked = UserChatPreference.query.filter_by(user_id=m_id_int, peer_id=admin_id, is_blocked=True).first()
+            if not blocked:
+                db.session.add(GroupMember(group_id=group.id, user_id=m_id_int))
+                added_members.append(m_id_int)
 
     db.session.commit()
     join_room(f"group_{group.id}")
@@ -1047,8 +1109,11 @@ def handle_send_group_message(data):
             "expires_at": db_msg.expires_at.isoformat() if db_msg.expires_at else None,
         }
         socketio.emit("receive_group_message", payload_data, to=f"group_{group_id}")
-    except Exception as exc:
-        emit("error", {"message": f"Group message processing failed: {exc}"})
+    except Exception:
+        db.session.rollback()
+        if current_app:
+            current_app.logger.exception("Group message processing failed.")
+        emit("error", {"message": "Group message processing failed."})
 
 
 @socketio.on("delete_message")
@@ -1107,10 +1172,13 @@ def handle_screenshot_attempt(data):
     group_id = safe_int((data or {}).get("group_id"))
 
     if peer_id:
-        emit_to_user(peer_id, "screenshot_attempt_alert", {
-            "user": sender_username,
-            "message": f"⚠️ {sender_username} triggered a screenshot/print shortcut.",
-        })
+        if peer_id != sender_id and db.session.get(User, peer_id):
+            blocked = UserChatPreference.query.filter_by(user_id=peer_id, peer_id=sender_id, is_blocked=True).first()
+            if not blocked:
+                emit_to_user(peer_id, "screenshot_attempt_alert", {
+                    "user": sender_username,
+                    "message": f"⚠️ {sender_username} triggered a screenshot/print shortcut.",
+                })
     elif group_id and GroupMember.query.filter_by(group_id=group_id, user_id=sender_id).first():
         socketio.emit("screenshot_attempt_alert", {
             "user": sender_username,

@@ -97,18 +97,35 @@ from app.state_store import load_persisted_session_key
 api_bp = Blueprint("api", __name__)
 
 
+def _mask_external_email(email_addr: str) -> str:
+    """Masks non-internal email addresses in public directory listings while preserving local PQC routing handles."""
+    if not email_addr or email_addr.endswith("@pqc.local"):
+        return email_addr
+    local, _, domain = email_addr.partition("@")
+    masked_local = (local[:2] + "***") if len(local) > 2 else "***"
+    return f"{masked_local}@{domain}"
+
+
 @api_bp.route("/users", methods=["GET"])
 def get_users():
     if "user_id" not in session:
         return jsonify({"error": "Unauthorized."}), 401
     current_user_id = session["user_id"]
-    users = User.query.filter(User.id != current_user_id).all()
+    limit = min(max(safe_int(request.args.get("limit"), 200) or 200, 1), 500)
+    offset = max(safe_int(request.args.get("offset"), 0) or 0, 0)
+    users = (
+        User.query.filter(User.id != current_user_id)
+        .order_by(User.id.asc())
+        .limit(limit)
+        .offset(offset)
+        .all()
+    )
     return jsonify([
         {
             "id": u.id,
             "username": u.username,
             "display_name": u.display_name or u.username,
-            "email": u.email,
+            "email": _mask_external_email(u.email),
             "is_online": u.id in online_users,
         }
         for u in users
@@ -140,7 +157,9 @@ def get_crypto_primitives():
 
 @api_bp.route("/crypto/agility", methods=["GET"])
 def get_crypto_agility_suites():
-    """Returns registered crypto-agility suites and active security policy."""
+    """Returns registered crypto-agility suites and active security policy (authenticated)."""
+    if "user_id" not in session:
+        return jsonify({"error": "Unauthorized."}), 401
     return jsonify({
         "security_policy": current_app.config.get("SECURITY_POLICY", "STRICT_PQC"),
         "allow_legacy_demo": current_app.config.get("ALLOW_LEGACY_DEMO", False),
@@ -168,7 +187,9 @@ def get_crypto_agility_suites():
 
 @api_bp.route("/crypto/attestation", methods=["GET"])
 def get_runtime_attestation():
-    """Returns signed runtime environment attestation including DLL SHA-256 hashes & posture."""
+    """Returns minimal health probe publicly, and full signed runtime attestation when authenticated."""
+    if "user_id" not in session:
+        return jsonify({"status": "ok"}), 200
     posture = {
         "session_cookie_httponly": bool(current_app.config.get("SESSION_COOKIE_HTTPONLY")),
         "session_cookie_secure": bool(current_app.config.get("SESSION_COOKIE_SECURE")),
@@ -350,7 +371,7 @@ def test_primitive():
     except Exception as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000
         verified = False
-        details = {"error": str(exc)}
+        details = {"error": exc.__class__.__name__}
 
     return jsonify({
         "status": "success" if verified else "error",
@@ -764,24 +785,22 @@ def get_network_status():
 
     lan_ip = "127.0.0.1"
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        lan_ip = s.getsockname()[0]
-        s.close()
+        lan_ip = socket.gethostbyname(socket.gethostname()) or "127.0.0.1"
     except OSError as exc:
-        current_app.logger.debug("LAN IP probe fallback: %s", exc)
+        current_app.logger.debug("LAN IP local resolution fallback: %s", exc)
 
     uid = session["user_id"]
     user_packets_count = sum(
         1 for p in captured_packets_buffer if p.get("sender_id") == uid or p.get("receiver_id") == uid
     )
+    user_sessions_count = sum(1 for a, b in active_session_keys if a == uid or b == uid)
     return jsonify({
         "status": "RUNNING",
         "lan_ip": lan_ip,
         "local_url": "http://localhost:5000",
         "lan_url": f"http://{lan_ip}:5000",
         "port": int(os.environ.get("PORT", 5000)),
-        "active_session_keys_count": len(active_session_keys),
+        "active_session_keys_count": user_sessions_count,
         "packets_captured_count": user_packets_count,
         "attacks_tested": attack_counters["tested"],
         "attacks_blocked": attack_counters["blocked"],
@@ -1018,6 +1037,12 @@ def api_encrypt_message():
 
     if not peer_id or not message or sequence_number is None or sequence_number <= 0:
         return jsonify({"error": "Invalid peer_id, message, or sequence_number."}), 400
+    if len(message) > 65536:
+        return jsonify({"error": "Message exceeds maximum 64KB length limit."}), 400
+
+    strict_pqc = current_app.config.get("SECURITY_POLICY") == "STRICT_PQC" and not current_app.config.get("ALLOW_LEGACY_DEMO", False)
+    if strict_pqc and mode == "Classical":
+        return jsonify({"error": "Classical RSA-only mode blocked under STRICT_PQC policy."}), 403
 
     session_key = active_session_keys.get((sender_id, peer_id)) or active_session_keys.get((peer_id, sender_id))
     ratchet_epoch = 0
@@ -1068,8 +1093,9 @@ def api_encrypt_message():
             "signature": base64.b64encode(sig).decode("utf-8"),
             "signature_type": sig_type,
         }), 200
-    except Exception as exc:
-        return jsonify({"error": f"Encryption failed: {exc}"}), 500
+    except Exception:
+        current_app.logger.exception("Message encryption failed for sender %s.", sender_id)
+        return jsonify({"error": "Encryption failed."}), 500
 
 
 # ---------------------------------------------------------------------------
@@ -1114,10 +1140,13 @@ def create_group():
     admin_id = session["user_id"]
     data = request.get_json(silent=True) or {}
     name = str(data.get("name", "")).strip()
-    member_ids = data.get("members", [])
+    raw_members = data.get("members", [])
 
     if not name:
         return jsonify({"error": "Group name is required."}), 400
+    if not isinstance(raw_members, list):
+        return jsonify({"error": "members must be a list of user IDs."}), 400
+    member_ids = raw_members[:100]
 
     group_key = generate_file_encryption_key()
     wrapped_key = get_custody_provider().wrap_secret(group_key, admin_id)
@@ -1173,6 +1202,7 @@ def delete_group(group_id: int):
     if group.admin_id == current_user_id:
         GroupMember.query.filter_by(group_id=group_id).delete()
         Message.query.filter_by(group_id=group_id).delete()
+        UserChatPreference.query.filter_by(group_id=group_id).delete()
         db.session.delete(group)
         record_audit_event(
             user_id=current_user_id,
@@ -1208,14 +1238,28 @@ def get_chat_history():
     peer_id = request.args.get("peer_id", type=int)
     group_id = request.args.get("group_id", type=int)
 
-    # Purge expired disappearing messages
+    # Purge expired disappearing messages scoped strictly to the requested conversation
     try:
         now = datetime.utcnow()
-        expired = Message.query.filter(Message.expires_at.isnot(None), Message.expires_at < now).all()
-        if expired:
-            for em in expired:
-                db.session.delete(em)
-            db.session.commit()
+        if peer_id:
+            deleted_exp = Message.query.filter(
+                Message.expires_at.isnot(None),
+                Message.expires_at < now,
+                db.or_(
+                    db.and_(Message.sender_id == current_user_id, Message.receiver_id == peer_id),
+                    db.and_(Message.sender_id == peer_id, Message.receiver_id == current_user_id),
+                ),
+            ).delete(synchronize_session=False)
+            if deleted_exp:
+                db.session.commit()
+        elif group_id:
+            deleted_exp = Message.query.filter(
+                Message.expires_at.isnot(None),
+                Message.expires_at < now,
+                Message.group_id == group_id,
+            ).delete(synchronize_session=False)
+            if deleted_exp:
+                db.session.commit()
     except Exception:
         db.session.rollback()
 
@@ -1389,8 +1433,9 @@ def decrypt_group_frame():
         aad = f"group-{msg.group_id}-{msg.sender_id}-{msg.sequence_number}".encode("utf-8")
         plaintext = decrypt_aes_gcm(msg_key, msg.encrypted_payload, msg.iv, msg.auth_tag, aad).decode("utf-8")
         return jsonify({"message_id": msg.id, "decrypted_content": plaintext}), 200
-    except Exception as exc:
-        return jsonify({"error": f"Failed to decrypt group frame: {exc}"}), 400
+    except Exception:
+        current_app.logger.debug("Failed to decrypt group frame for message_id=%s.", message_id)
+        return jsonify({"error": "Failed to decrypt group frame."}), 400
 
 
 @api_bp.route("/chat/history", methods=["DELETE"])
@@ -1527,16 +1572,22 @@ def delete_single_message(message_id: int):
 # Chat Preferences (Pin, Archive, Block, Argon2id Lock, Info, Disappearing)
 # ---------------------------------------------------------------------------
 def _get_or_create_pref(user_id: int, peer_id: int | None = None, group_id: int | None = None):
-    if peer_id:
-        pref = UserChatPreference.query.filter_by(user_id=user_id, peer_id=peer_id).first()
+    p_id = safe_int(peer_id)
+    g_id = safe_int(group_id)
+    if p_id:
+        if p_id == user_id or not db.session.get(User, p_id):
+            return None
+        pref = UserChatPreference.query.filter_by(user_id=user_id, peer_id=p_id).first()
         if not pref:
-            pref = UserChatPreference(user_id=user_id, peer_id=peer_id)
+            pref = UserChatPreference(user_id=user_id, peer_id=p_id)
             db.session.add(pref)
         return pref
-    if group_id:
-        pref = UserChatPreference.query.filter_by(user_id=user_id, group_id=group_id).first()
+    if g_id:
+        if not GroupMember.query.filter_by(group_id=g_id, user_id=user_id).first():
+            return None
+        pref = UserChatPreference.query.filter_by(user_id=user_id, group_id=g_id).first()
         if not pref:
-            pref = UserChatPreference(user_id=user_id, group_id=group_id)
+            pref = UserChatPreference(user_id=user_id, group_id=g_id)
             db.session.add(pref)
         return pref
     return None
@@ -1895,6 +1946,8 @@ def manage_disappearing_timer():
         group_id = request.args.get("group_id", type=int)
         if not peer_id and not group_id:
             return jsonify({"error": "peer_id or group_id required."}), 400
+        if group_id and not GroupMember.query.filter_by(group_id=group_id, user_id=current_user_id).first():
+            return jsonify({"error": "Not authorized."}), 403
         q = UserChatPreference.query.filter_by(user_id=current_user_id)
         q = q.filter_by(peer_id=peer_id) if peer_id else q.filter_by(group_id=group_id)
         pref = q.first()
@@ -1909,11 +1962,19 @@ def manage_disappearing_timer():
         days = 0.0
 
     if peer_id:
+        if peer_id == current_user_id:
+            return jsonify({"error": "Cannot set disappearing timer for self."}), 400
         if not db.session.get(User, peer_id):
             return jsonify({"error": "Target peer user not found."}), 404
         blocked = UserChatPreference.query.filter_by(user_id=peer_id, peer_id=current_user_id, is_blocked=True).first()
         if blocked:
             return jsonify({"error": "Cannot modify preferences for a user who blocked you."}), 403
+    elif group_id:
+        grp = db.session.get(GroupChat, group_id)
+        if not grp:
+            return jsonify({"error": "Group not found."}), 404
+        if grp.admin_id != current_user_id:
+            return jsonify({"error": "Only the group admin can modify group disappearing timers."}), 403
 
     pref = _get_or_create_pref(current_user_id, peer_id=peer_id, group_id=group_id)
     if not pref:
@@ -1928,6 +1989,17 @@ def manage_disappearing_timer():
             peer_pref.disappearing_days = days
             peer_pref.updated_at = datetime.utcnow()
 
+    record_audit_event(
+        user_id=current_user_id,
+        action="DISAPPEARING_TIMER_UPDATED",
+        algorithm="N/A",
+        mode="SYSTEM",
+        result="SUCCESS",
+        risk_level="LOW",
+        details=f"Disappearing timer set to {days}d for {'peer=' + str(peer_id) if peer_id else 'group=' + str(group_id)}.",
+        ip_address=request.remote_addr,
+        commit=False,
+    )
     db.session.commit()
 
     if peer_id:

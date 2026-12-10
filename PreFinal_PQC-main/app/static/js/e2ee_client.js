@@ -64,7 +64,7 @@ const QuantE2EE = (() => {
         });
         if (existing && existing.mlkemPublicB64) return existing;
 
-        // WebCrypto Classical Non-Extractable EC P-384 keys
+        // WebCrypto Classical Non-Extractable EC P-384 keys + AES-GCM device key for wrapping PQC secrets
         const ecdhPair = await crypto.subtle.generateKey(
             { name: 'ECDH', namedCurve: 'P-384' },
             false,
@@ -75,21 +75,33 @@ const QuantE2EE = (() => {
             false,
             ['sign', 'verify']
         );
+        const localWrapKey = await crypto.subtle.generateKey(
+            { name: 'AES-GCM', length: 256 },
+            false,
+            ['encrypt', 'decrypt']
+        );
         const ecdhPubJwk = await crypto.subtle.exportKey('jwk', ecdhPair.publicKey);
         const ecdsaPubJwk = await crypto.subtle.exportKey('jwk', ecdsaPair.publicKey);
 
-        // Post-Quantum ML-KEM-1024 + ML-DSA-87 in browser (@noble/post-quantum)
+        // Post-Quantum ML-KEM-1024 + ML-DSA-87 in browser (@noble/post-quantum), wrapped at rest under non-extractable AES-GCM CryptoKey
         let mlkemPublicB64 = null;
-        let mlkemSecret = null;
+        let mlkemWrapped = null;
         let mldsaPublicB64 = null;
-        let mldsaSecret = null;
+        let mldsaWrapped = null;
         if (window.NoblePQ && window.NoblePQ.ml_kem1024 && window.NoblePQ.ml_dsa87) {
             const kem = window.NoblePQ.ml_kem1024.keygen();
             const dsa = window.NoblePQ.ml_dsa87.keygen();
             mlkemPublicB64 = bufToB64(kem.publicKey);
-            mlkemSecret = kem.secretKey;
+            const ivKem = crypto.getRandomValues(new Uint8Array(12));
+            const ctKem = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: ivKem }, localWrapKey, kem.secretKey));
+            mlkemWrapped = { iv: ivKem, ct: ctKem };
+            kem.secretKey.fill(0);
+
             mldsaPublicB64 = bufToB64(dsa.publicKey);
-            mldsaSecret = dsa.secretKey;
+            const ivDsa = crypto.getRandomValues(new Uint8Array(12));
+            const ctDsa = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: ivDsa }, localWrapKey, dsa.secretKey));
+            mldsaWrapped = { iv: ivDsa, ct: ctDsa };
+            dsa.secretKey.fill(0);
         }
 
         const record = {
@@ -98,10 +110,11 @@ const QuantE2EE = (() => {
             ecdhPublicJwk: ecdhPubJwk,
             ecdsaPrivate: ecdsaPair.privateKey,
             ecdsaPublicJwk: ecdsaPubJwk,
+            localWrapKey,
             mlkemPublicB64,
-            mlkemSecret,
+            mlkemWrapped,
             mldsaPublicB64,
-            mldsaSecret,
+            mldsaWrapped,
             createdAt: new Date().toISOString(),
         };
 
@@ -114,14 +127,27 @@ const QuantE2EE = (() => {
         return record;
     }
 
+    async function unwrapPqSecret(record, wrappedField, legacyField) {
+        if (record[wrappedField] && record.localWrapKey) {
+            const { iv, ct } = record[wrappedField];
+            const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, record.localWrapKey, ct);
+            return new Uint8Array(plain);
+        }
+        return record[legacyField] || null;
+    }
+
     async function publishPublicBundle(username) {
         try {
             const id = await getOrCreateLocalIdentity(username);
             if (!id) return false;
             const hasPQ = Boolean(id.mlkemPublicB64 && id.mldsaPublicB64);
-            await fetch('/api/keys/e2ee_bundle', {
+            const headers = { 'Content-Type': 'application/json' };
+            if (window.__QUANT_CSRF_TOKEN) {
+                headers['X-CSRF-Token'] = window.__QUANT_CSRF_TOKEN;
+            }
+            const res = await fetch('/api/keys/e2ee_bundle', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers,
                 body: JSON.stringify({
                     e2ee_public_bundle: {
                         suite: hasPQ
@@ -135,7 +161,7 @@ const QuantE2EE = (() => {
                     },
                 }),
             });
-            return true;
+            return res.ok;
         } catch (err) {
             console.warn('E2EE bundle publish skipped:', err);
             return false;
@@ -201,8 +227,10 @@ const QuantE2EE = (() => {
 
         let compositeSigObj = { ecdsa: bufToB64(ecdsaSig) };
         let sigType = 'ECDSA-P384-E2EE';
-        if (window.NoblePQ && id.mldsaSecret) {
-            const pqSig = window.NoblePQ.ml_dsa87.sign(sigInput, id.mldsaSecret);
+        const mldsaSecretBytes = await unwrapPqSecret(id, 'mldsaWrapped', 'mldsaSecret');
+        if (window.NoblePQ && mldsaSecretBytes) {
+            const pqSig = window.NoblePQ.ml_dsa87.sign(sigInput, mldsaSecretBytes);
+            mldsaSecretBytes.fill(0);
             compositeSigObj.mldsa87 = bufToB64(pqSig);
             sigType = 'COMPOSITE-MLDSA87+P384-E2EE';
         }
@@ -224,8 +252,15 @@ const QuantE2EE = (() => {
         const kemCtBytes = pkg.kem_ciphertext_b64 ? b64ToBuf(pkg.kem_ciphertext_b64) : new Uint8Array(0);
         let pqSecret = null;
 
-        if (kemCtBytes.length > 0 && window.NoblePQ && id.mlkemSecret) {
-            pqSecret = window.NoblePQ.ml_kem1024.decapsulate(kemCtBytes, id.mlkemSecret);
+        if (peerBundle.mlkem1024_public_b64 && kemCtBytes.length === 0) {
+            throw new Error('E2EE Downgrade Blocked: Missing required ML-KEM-1024 ciphertext.');
+        }
+        const mlkemSecretBytes = await unwrapPqSecret(id, 'mlkemWrapped', 'mlkemSecret');
+        if (kemCtBytes.length > 0 && window.NoblePQ && mlkemSecretBytes) {
+            pqSecret = window.NoblePQ.ml_kem1024.decapsulate(kemCtBytes, mlkemSecretBytes);
+            mlkemSecretBytes.fill(0);
+        } else if (kemCtBytes.length > 0) {
+            throw new Error('ML-KEM-1024 secret key unavailable for E2EE decryption.');
         }
 
         const ct = b64ToBuf(pkg.encrypted_payload);
@@ -234,32 +269,36 @@ const QuantE2EE = (() => {
         const combined = concatBytes(ct, tag);
         const aad = new TextEncoder().encode(aadStr);
 
-        // Verify composite signature when peer bundle includes public keys
-        if (peerBundle.ecdsa_public_jwk && pkg.signature) {
-            const sigInput = concatBytes(aad, combined, kemCtBytes);
-            const sigEnv = JSON.parse(atob(pkg.signature));
-            const ecdsaPubKey = await crypto.subtle.importKey(
-                'jwk',
-                peerBundle.ecdsa_public_jwk,
-                { name: 'ECDSA', namedCurve: 'P-384' },
-                false,
-                ['verify']
-            );
-            const okEc = await crypto.subtle.verify(
-                { name: 'ECDSA', hash: 'SHA-384' },
-                ecdsaPubKey,
-                b64ToBuf(sigEnv.ecdsa),
-                sigInput
-            );
-            if (!okEc) throw new Error('E2EE ECDSA-P384 signature invalid');
-            if (sigEnv.mldsa87 && peerBundle.mldsa87_public_b64 && window.NoblePQ) {
-                const okPq = window.NoblePQ.ml_dsa87.verify(
-                    b64ToBuf(sigEnv.mldsa87),
-                    sigInput,
-                    b64ToBuf(peerBundle.mldsa87_public_b64)
-                );
-                if (!okPq) throw new Error('E2EE ML-DSA-87 signature invalid');
+        // Verify composite signature strictly (fail closed on missing or stripped ML-DSA-87 layer)
+        if (!peerBundle.ecdsa_public_jwk || !pkg.signature) {
+            throw new Error('E2EE signature or peer public key missing.');
+        }
+        const sigInput = concatBytes(aad, combined, kemCtBytes);
+        const sigEnv = JSON.parse(atob(pkg.signature));
+        const ecdsaPubKey = await crypto.subtle.importKey(
+            'jwk',
+            peerBundle.ecdsa_public_jwk,
+            { name: 'ECDSA', namedCurve: 'P-384' },
+            false,
+            ['verify']
+        );
+        const okEc = await crypto.subtle.verify(
+            { name: 'ECDSA', hash: 'SHA-384' },
+            ecdsaPubKey,
+            b64ToBuf(sigEnv.ecdsa),
+            sigInput
+        );
+        if (!okEc) throw new Error('E2EE ECDSA-P384 signature invalid');
+        if (peerBundle.mldsa87_public_b64) {
+            if (!sigEnv.mldsa87 || !window.NoblePQ) {
+                throw new Error('E2EE Signature Downgrade Blocked: Missing ML-DSA-87 layer.');
             }
+            const okPq = window.NoblePQ.ml_dsa87.verify(
+                b64ToBuf(sigEnv.mldsa87),
+                sigInput,
+                b64ToBuf(peerBundle.mldsa87_public_b64)
+            );
+            if (!okPq) throw new Error('E2EE ML-DSA-87 signature invalid');
         }
 
         const transcriptBytes = concatBytes(aad, kemCtBytes);

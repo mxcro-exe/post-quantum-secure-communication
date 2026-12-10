@@ -101,6 +101,8 @@ def consume_ws_ticket(token: str, expected_user_id: int, origin: str = "") -> bo
             _USED_WS_TICKETS.pop(k, None)
         if ticket_id in _USED_WS_TICKETS:
             return False
+        while len(_USED_WS_TICKETS) >= 10000:
+            _USED_WS_TICKETS.pop(next(iter(_USED_WS_TICKETS)))
         _USED_WS_TICKETS[ticket_id] = float(exp + 60)
         return True
 
@@ -160,25 +162,78 @@ class SlidingReplayWindow:
             return False
         return (bitmap & (1 << diff)) == 0
 
+    @staticmethod
+    def _apply_seq(highest: int, bitmap: int, seq: int) -> tuple[int, int]:
+        if seq > highest:
+            shift = seq - highest
+            if shift >= SLIDING_WINDOW_BITS:
+                bitmap = 1
+            else:
+                bitmap = ((bitmap << shift) | 1) & _BITMAP_MASK
+            highest = seq
+        else:
+            diff = highest - seq
+            if diff < SLIDING_WINDOW_BITS:
+                bitmap |= (1 << diff)
+        return highest, bitmap
+
     @classmethod
     def record_valid(cls, scope_key: str, seq: int) -> None:
-        """Commits verified `seq` into persistent sliding-window bitmap AFTER signature/AEAD checks pass."""
+        """Commits verified `seq` into persistent sliding-window bitmap atomically across workers."""
         if seq <= 0:
             return
         with _STATE_LOCK:
-            highest, bitmap = cls._load(scope_key)
-            if seq > highest:
-                shift = seq - highest
-                if shift >= SLIDING_WINDOW_BITS:
-                    bitmap = 1
-                else:
-                    bitmap = ((bitmap << shift) | 1) & _BITMAP_MASK
-                highest = seq
+            r = _get_redis()
+            if r is not None:
+                rkey = f"quant:replay:{scope_key}"
+                for _ in range(5):
+                    try:
+                        with r.pipeline() as pipe:
+                            pipe.watch(rkey)
+                            raw = pipe.get(rkey)
+                            if raw:
+                                data = json.loads(raw.decode("utf-8"))
+                                h, b = int(data["h"]), int(data["b"], 16)
+                            else:
+                                h, b = 0, 0
+                            nh, nb = cls._apply_seq(h, b, seq)
+                            payload = json.dumps({"h": nh, "b": hex(nb)}).encode("utf-8")
+                            pipe.multi()
+                            pipe.set(rkey, payload, ex=86400 * 30)
+                            pipe.execute()
+                            break
+                    except Exception as exc:
+                        if current_app:
+                            current_app.logger.debug("Redis replay CAS retry: %s", exc)
+                        time.sleep(0.005)
+
+            query = ReplayWindowState.query.filter_by(scope_key=scope_key)
+            if db.engine.dialect.name != "sqlite":
+                query = query.with_for_update()
+            row = query.first()
+            h, b = (int(row.highest_seq), int(row.bitmap_hex or "0", 16)) if row else (0, 0)
+            nh, nb = cls._apply_seq(h, b, seq)
+            if not row:
+                row = ReplayWindowState(scope_key=scope_key, highest_seq=nh, bitmap_hex=hex(nb))
+                db.session.add(row)
             else:
-                diff = highest - seq
-                if diff < SLIDING_WINDOW_BITS:
-                    bitmap |= (1 << diff)
-            cls._save(scope_key, highest, bitmap)
+                row.highest_seq = nh
+                row.bitmap_hex = hex(nb)
+                row.updated_at = datetime.utcnow()
+            db.session.commit()
+
+    @classmethod
+    def reset_scope(cls, scope_key: str) -> None:
+        """Resets sliding-window bitmap in both Redis and DB on fresh session establishment."""
+        with _STATE_LOCK:
+            r = _get_redis()
+            if r is not None:
+                try:
+                    r.delete(f"quant:replay:{scope_key}")
+                except Exception as exc:
+                    if current_app:
+                        current_app.logger.debug("Redis replay scope reset skipped: %s", exc)
+            ReplayWindowState.query.filter_by(scope_key=scope_key).delete()
 
 
 # ---------------------------------------------------------------------------

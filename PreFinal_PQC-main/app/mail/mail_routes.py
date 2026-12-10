@@ -32,7 +32,7 @@ from app.crypto.symmetric import (
     generate_file_encryption_key,
 )
 from app.crypto.x25519_curve import generate_x25519_keypair
-from app.models import Email, User, UserKeyVersion, db
+from app.models import Email, User, UserChatPreference, UserKeyVersion, db
 from app.security import get_user_private_keys, record_audit_event
 
 mail_bp = Blueprint("mail", __name__)
@@ -144,8 +144,9 @@ def _unwrap_dek_for_viewer(email_record: Email, viewer: User, envelope: dict, aa
         return dek, needs_rewrap
 
     from app.crypto.key_derivation import derive_hkdf_key
+    kms_secret = (current_app.config.get("QUANT_KMS_MASTER_KEY") or current_app.config["SECRET_KEY"]).encode("utf-8")
     kms_key = derive_hkdf_key(
-        current_app.config["SECRET_KEY"].encode("utf-8") + aad,
+        kms_secret + aad,
         length=32,
         info=b"quant-mail-legacy-wrap",
         hash_alg="sha512",
@@ -203,10 +204,15 @@ def send_email():
 
     if not recipient_email or not subject or not body_str:
         return jsonify({"error": "Recipient, subject, and body are required."}), 400
+    if len(subject) > 255 or len(body_str) > 524288:
+        return jsonify({"error": "Subject (>255 chars) or body (>512KB) exceeds limits."}), 400
 
     receiver = User.query.filter_by(email=recipient_email).first() or User.query.filter_by(username=recipient_email).first()
     if not receiver:
         return jsonify({"error": f"Recipient {recipient_email} not found."}), 404
+
+    if UserChatPreference.query.filter_by(user_id=receiver.id, peer_id=sender_id, is_blocked=True).first():
+        return jsonify({"error": "Mail delivery blocked by recipient privacy settings."}), 403
 
     try:
         sender_privs = get_user_private_keys(sender)
@@ -252,8 +258,9 @@ def send_email():
             }
         else:
             from app.crypto.key_derivation import derive_hkdf_key
+            kms_secret = (current_app.config.get("QUANT_KMS_MASTER_KEY") or current_app.config["SECRET_KEY"]).encode("utf-8")
             kms_key = derive_hkdf_key(
-                current_app.config["SECRET_KEY"].encode("utf-8") + aad,
+                kms_secret + aad,
                 length=32,
                 info=b"quant-mail-legacy-wrap",
                 hash_alg="sha512",
@@ -295,6 +302,8 @@ def send_email():
         email_record.signature = base64.b64encode(sig).decode("utf-8")
         email_record.signature_type = sig_type
 
+        from app.api.routes import _mask_external_email
+        masked_recv = _mask_external_email(receiver.email)
         record_audit_event(
             user_id=sender_id,
             action="EMAIL_ENCRYPT_SEND",
@@ -302,18 +311,19 @@ def send_email():
             mode=mode_label,
             result="SUCCESS",
             risk_level="LOW",
-            details=f"Encrypted email #{email_record.id} dispatched to {receiver.email} (kv s{sender_kv}/r{receiver_kv}).",
+            details=f"Encrypted email #{email_record.id} dispatched to User#{receiver.id} (kv s{sender_kv}/r{receiver_kv}).",
             ip_address=request.remote_addr,
             commit=False,
         )
         db.session.commit()
         return jsonify({
-            "message": f"Encrypted email sent securely to {receiver.email}.",
+            "message": f"Encrypted email sent securely to {masked_recv}.",
             "email_id": email_record.id,
         }), 201
-    except Exception as exc:
+    except Exception:
         db.session.rollback()
-        return jsonify({"error": f"Mail encryption failed: {exc}"}), 500
+        current_app.logger.exception("Mail encryption failed for sender %s.", sender.id)
+        return jsonify({"error": "Mail encryption failed."}), 500
 
 
 @mail_bp.route("/inbox", methods=["GET"])
@@ -321,7 +331,15 @@ def get_inbox():
     if "user_id" not in session:
         return jsonify({"error": "Unauthorized."}), 401
     viewer = db.session.get(User, session["user_id"])
-    emails = Email.query.filter_by(receiver_id=session["user_id"]).order_by(Email.timestamp.desc()).all()
+    limit = min(max(request.args.get("limit", default=50, type=int) or 50, 1), 200)
+    offset = max(request.args.get("offset", default=0, type=int) or 0, 0)
+    emails = (
+        Email.query.filter_by(receiver_id=session["user_id"])
+        .order_by(Email.timestamp.desc())
+        .limit(limit)
+        .offset(offset)
+        .all()
+    )
     out = []
     for e in emails:
         d = e.to_dict()
@@ -336,7 +354,15 @@ def get_sent():
     if "user_id" not in session:
         return jsonify({"error": "Unauthorized."}), 401
     viewer = db.session.get(User, session["user_id"])
-    emails = Email.query.filter_by(sender_id=session["user_id"]).order_by(Email.timestamp.desc()).all()
+    limit = min(max(request.args.get("limit", default=50, type=int) or 50, 1), 200)
+    offset = max(request.args.get("offset", default=0, type=int) or 0, 0)
+    emails = (
+        Email.query.filter_by(sender_id=session["user_id"])
+        .order_by(Email.timestamp.desc())
+        .limit(limit)
+        .offset(offset)
+        .all()
+    )
     out = []
     for e in emails:
         d = e.to_dict()
@@ -369,6 +395,9 @@ def read_email(mail_id: int):
 
         sig_bytes = base64.b64decode(email_record.signature)
         if email_record.envelope_version == "v2":
+            strict_pqc = current_app.config.get("SECURITY_POLICY") == "STRICT_PQC" and not current_app.config.get("ALLOW_LEGACY_DEMO", False)
+            if strict_pqc and (email_record.mode == "Classical" or email_record.signature_type == "RSA"):
+                return jsonify({"error": "Classical RSA-only email blocked under STRICT_PQC policy."}), 403
             sign_input = aad + email_record.encrypted_body.encode("utf-8")
             mldsa_pub, ecdsa_pub, rsa_pub = _sender_public_bundle(sender, email_record.sender_key_version)
             if email_record.signature_type == "RSA":
@@ -382,7 +411,8 @@ def read_email(mail_id: int):
                     require_ecdsa=bool(ecdsa_pub),
                 )
             else:
-                sig_verified = pqc_sig_verify(mldsa_pub, sign_input, sig_bytes, alg="ML-DSA-65")
+                mldsa_alg = {1312: "ML-DSA-44", 1952: "ML-DSA-65", 2592: "ML-DSA-87"}.get(len(mldsa_pub), "ML-DSA-87")
+                sig_verified = pqc_sig_verify(mldsa_pub, sign_input, sig_bytes, alg=mldsa_alg)
 
             if not sig_verified:
                 return jsonify({"error": "Email signature verification failed! Possible tampering."}), 400
@@ -422,8 +452,9 @@ def read_email(mail_id: int):
         email_dict["decrypted_body"] = plaintext_body
         email_dict["signature_verified"] = sig_verified
         return jsonify(email_dict), 200
-    except Exception as exc:
+    except Exception:
+        current_app.logger.debug("Email decryption failed for email_id=%s.", email_id)
         email_dict = email_record.to_dict()
-        email_dict["decrypted_body"] = f"[Encrypted Email Body — Decryption failed: {exc}]"
+        email_dict["decrypted_body"] = "[Encrypted Email Body — Decryption failed]"
         email_dict["signature_verified"] = False
         return jsonify(email_dict), 200

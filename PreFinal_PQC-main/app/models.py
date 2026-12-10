@@ -52,6 +52,7 @@ class User(db.Model):
     # Brute-force lockout tracking & TOTP MFA
     mfa_enabled = db.Column(db.Boolean, default=False)
     mfa_secret_wrapped = db.Column(db.Text, nullable=True)
+    last_totp_step = db.Column(db.Integer, default=0)
     failed_logins = db.Column(db.Integer, default=0)
     locked_until = db.Column(db.DateTime, nullable=True)
 

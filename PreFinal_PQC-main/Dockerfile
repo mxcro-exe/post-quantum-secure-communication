@@ -29,7 +29,8 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r /tmp/requirements.txt
+    pip install --no-cache-dir -r /tmp/requirements.txt && \
+    pip install --no-cache-dir gunicorn==23.0.0
 
 # --- Final Runtime Stage ---
 FROM python:3.11-slim-bookworm
@@ -75,4 +76,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
 
 # Run behind TLS reverse proxy; pass SECRET_KEY, QUANT_KMS_MASTER_KEY, REDIS_URL, ALLOWED_ORIGINS at runtime.
 # Recommended docker run flags: --read-only --tmpfs /tmp:noexec,nosuid,size=64m --cap-drop=ALL --security-opt=no-new-privileges
-CMD ["python", "wsgi.py"]
+CMD ["gunicorn", "--worker-class", "gthread", "--threads", "16", "-w", "1", "--bind", "0.0.0.0:5000", "--timeout", "120", "wsgi:app"]

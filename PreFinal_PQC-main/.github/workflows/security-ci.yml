@@ -72,7 +72,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install bandit pip-audit semgrep cyclonedx-bom
-          bandit -r app -lll -iii -f txt
+          bandit -r app run.py wsgi.py -ll -f txt
           semgrep scan --config=p/python --config=p/flask --config=p/security-audit app/
           pip-audit -r requirements.txt
           cyclonedx-py requirements requirements.txt -o quant-sbom.cdx.json

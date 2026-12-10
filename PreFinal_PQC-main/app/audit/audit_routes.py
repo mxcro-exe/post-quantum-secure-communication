@@ -63,9 +63,11 @@ def get_audit_merkle_anchor():
 
 @audit_bp.route("/threat_radar", methods=["GET"])
 def get_threat_radar():
-    """Returns real-time intrusion anomaly metrics, quarantined IPs, and audit chain integrity."""
+    """Returns real-time intrusion anomaly metrics, quarantined IPs, and audit chain integrity (Admin only)."""
     if "user_id" not in session:
         return jsonify({"error": "Unauthorized."}), 401
+    if session.get("role", "user") != "admin":
+        return jsonify({"error": "Administrator privileges required."}), 403
     valid, verified_count = verify_audit_chain()
     return jsonify({
         "chain_intact": valid,

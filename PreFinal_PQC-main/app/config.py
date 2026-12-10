@@ -34,17 +34,67 @@ _KNOWN_WEAK_SECRETS = {
 }
 
 
+def _resolve_dev_secret(base_dir: Path, filename: str = ".dev_secret_key") -> str:
+    """Loads or generates a persistent high-entropy development key inside gitignored instance/."""
+    key_file = base_dir / "instance" / filename
+    try:
+        if key_file.is_file():
+            existing = key_file.read_text(encoding="utf-8").strip()
+            if existing and existing not in _KNOWN_WEAK_SECRETS and len(existing) >= 32:
+                return existing
+        key_file.parent.mkdir(parents=True, exist_ok=True)
+        generated = secrets.token_hex(32)
+        key_file.write_text(generated, encoding="utf-8")
+        try:
+            os.chmod(key_file, 0o600)
+        except OSError:
+            pass
+        return generated
+    except OSError:
+        return secrets.token_hex(32)
+
+
 class Config:
     ENV = os.environ.get("FLASK_ENV", "development").lower()
     _env_secret = os.environ.get("SECRET_KEY", "").strip()
+    _env_kms = os.environ.get("QUANT_KMS_MASTER_KEY", "").strip()
+    _env_audit = os.environ.get("QUANT_AUDIT_HMAC_KEY", "").strip()
+    _env_pepper = os.environ.get("QUANT_PASSWORD_PEPPER", "").strip()
 
     if ENV == "production" and (_env_secret in _KNOWN_WEAK_SECRETS or len(_env_secret) < 32):
         raise RuntimeError(
             "FATAL: In production, SECRET_KEY must be set via environment/KMS with at least 32 characters."
         )
 
-    # Never fall back to a static hardcoded secret string
-    SECRET_KEY = _env_secret if (_env_secret and _env_secret not in _KNOWN_WEAK_SECRETS) else secrets.token_hex(32)
+    # Persist local dev secret inside gitignored instance/.dev_secret_key so ARGON2P/KMS survive restarts
+    SECRET_KEY = (
+        _env_secret
+        if (_env_secret and _env_secret not in _KNOWN_WEAK_SECRETS)
+        else _resolve_dev_secret(BASE_DIR, ".dev_secret_key")
+    )
+
+    if ENV == "production" and (
+        not _env_kms or _env_kms in _KNOWN_WEAK_SECRETS or len(_env_kms) < 32 or _env_kms == SECRET_KEY
+    ):
+        raise RuntimeError(
+            "FATAL: In production, QUANT_KMS_MASTER_KEY must be set (>= 32 chars) and distinct from SECRET_KEY."
+        )
+
+    QUANT_KMS_MASTER_KEY = (
+        _env_kms
+        if (_env_kms and _env_kms not in _KNOWN_WEAK_SECRETS and len(_env_kms) >= 32)
+        else _resolve_dev_secret(BASE_DIR, ".dev_kms_key")
+    )
+    QUANT_AUDIT_HMAC_KEY = (
+        _env_audit
+        if (_env_audit and _env_audit not in _KNOWN_WEAK_SECRETS and len(_env_audit) >= 32)
+        else _resolve_dev_secret(BASE_DIR, ".dev_audit_key")
+    )
+    QUANT_PASSWORD_PEPPER = (
+        _env_pepper
+        if (_env_pepper and _env_pepper not in _KNOWN_WEAK_SECRETS and len(_env_pepper) >= 32)
+        else _resolve_dev_secret(BASE_DIR, ".dev_pepper_key")
+    )
 
     SQLALCHEMY_DATABASE_URI = os.environ.get("DATABASE_URL", "sqlite:///pqc_chat.db")
     SQLALCHEMY_TRACK_MODIFICATIONS = False

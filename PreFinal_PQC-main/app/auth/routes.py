@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
+import re
 import secrets
+import time
 import uuid
 from datetime import datetime, timedelta
 import bcrypt
@@ -53,8 +56,9 @@ _DUMMY_ARGON2_HASH = hash_password_hybrid("quant-timing-dummy-2026!", b"quant-du
 
 
 def _password_pepper() -> bytes:
-    sec = str(current_app.config["SECRET_KEY"]).encode("utf-8")
-    return hashlib.sha3_512(b"quant-auth-pepper-v2|" + sec).digest()
+    sec_raw = current_app.config.get("QUANT_PASSWORD_PEPPER") or current_app.config["SECRET_KEY"]
+    sec = sec_raw.encode("utf-8") if isinstance(sec_raw, str) else sec_raw
+    return hashlib.sha3_512(b"quant-auth-pepper-v3|" + sec).digest()
 
 
 def _derive_user_kek(password: str, salt_b64: str) -> bytes:
@@ -118,8 +122,9 @@ def register():
         mlkem_pub, mlkem_priv = generate_pqc_kem_keypair(alg="ML-KEM-1024")
         slhdsa_pub, slhdsa_priv = generate_slh_dsa_keypair()
         x25519_priv, x25519_pub = generate_x25519_keypair()
-    except Exception as exc:
-        return jsonify({"error": f"Failed to generate cryptographic identity key suite: {exc}"}), 500
+    except Exception:
+        current_app.logger.exception("Cryptographic identity suite generation failed during registration.")
+        return jsonify({"error": "Failed to generate cryptographic identity key suite."}), 500
 
     new_user = User(
         username=username,
@@ -201,9 +206,10 @@ def register():
         )
         db.session.commit()
         return jsonify({"message": f"Registration successful! Your PQC email is {email}."}), 201
-    except Exception as exc:
+    except Exception:
         db.session.rollback()
-        return jsonify({"error": f"Database error occurred during registration: {exc}"}), 500
+        current_app.logger.exception("Database error occurred during registration for user '%s'.", username)
+        return jsonify({"error": "Database error occurred during registration."}), 500
 
 
 @auth_bp.route("/login", methods=["POST"])
@@ -217,6 +223,11 @@ def login():
 
     if not username or not password:
         return jsonify({"error": "Username and password are required."}), 400
+
+    # Per-(username, IP) rate shield prevents targeted remote lockout DoS against legitimate users
+    if not check_rate_limit("auth_login_acct_ip", "8/5minutes", key_suffix=f"{username}:{request.remote_addr}"):
+        record_security_anomaly(request.remote_addr, "targeted_login_bruteforce", weight=3)
+        return jsonify({"error": "Too many failed attempts from this network address. Try again later."}), 429
 
     user = User.query.filter_by(username=username).first()
     if user and user.locked_until and user.locked_until > datetime.utcnow():
@@ -238,7 +249,7 @@ def login():
         record_security_anomaly(request.remote_addr, "login_fail", weight=2)
         if user:
             user.failed_logins = (user.failed_logins or 0) + 1
-            if user.failed_logins >= 8:
+            if user.failed_logins >= 15:
                 user.locked_until = datetime.utcnow() + timedelta(minutes=5)
         record_audit_event(
             user_id=user.id if user else None,
@@ -257,9 +268,19 @@ def login():
         if not mfa_code:
             return jsonify({"error": "MFA verification code required.", "mfa_required": True}), 403
         totp_secret = get_custody_provider().unwrap_secret(user.mfa_secret_wrapped, user.id).decode("utf-8")
-        if not pyotp.TOTP(totp_secret).verify(mfa_code, valid_window=1):
+        totp = pyotp.TOTP(totp_secret)
+        cur_step = int(time.time() // 30)
+        matched_step = None
+        for offset in (0, -1, 1):
+            candidate = cur_step + offset
+            if hmac.compare_digest(totp.at(candidate * 30), mfa_code):
+                matched_step = candidate
+                break
+        if matched_step is None or matched_step <= int(user.last_totp_step or 0):
             record_security_anomaly(request.remote_addr, "mfa_fail", weight=3)
             user.failed_logins = (user.failed_logins or 0) + 1
+            if user.failed_logins >= 10:
+                user.locked_until = datetime.utcnow() + timedelta(minutes=5)
             record_audit_event(
                 user_id=user.id,
                 action="USER_LOGIN_MFA_FAILED",
@@ -267,10 +288,11 @@ def login():
                 mode="SYSTEM",
                 result="FAILED",
                 risk_level="HIGH",
-                details=f"Invalid MFA TOTP code for '{username}'.",
+                details=f"Invalid or replayed MFA TOTP code for '{username}'.",
                 ip_address=request.remote_addr,
             )
-            return jsonify({"error": "Invalid MFA verification code."}), 401
+            return jsonify({"error": "Invalid or already-used MFA verification code."}), 401
+        user.last_totp_step = matched_step
 
     user.failed_logins = 0
     user.locked_until = None
@@ -441,7 +463,9 @@ def update_profile():
             return jsonify({"error": "Display name too long (max 80 chars)."}), 400
         user.display_name = new_display
 
-    if new_email and "@" in new_email:
+    if new_email:
+        if len(new_email) > 120 or not re.fullmatch(r"^[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}$", new_email):
+            return jsonify({"error": "Invalid email address format."}), 400
         existing = User.query.filter(User.email == new_email, User.id != user.id).first()
         if existing:
             return jsonify({"error": "Email address is already in use."}), 409
@@ -468,6 +492,22 @@ def mfa_setup():
     user = db.session.get(User, session["user_id"])
     if not user:
         return jsonify({"error": "User not found."}), 404
+
+    if user.mfa_enabled and user.mfa_secret_wrapped:
+        data = request.get_json(silent=True) or {}
+        password = str(data.get("password", ""))
+        mfa_code = str(data.get("mfa_code", "")).strip()
+        pepper = _password_pepper()
+        pw_ok = (
+            verify_password_hybrid(password, user.password_hash, pepper)
+            if user.password_hash.startswith("ARGON2P$")
+            else bool(password and bcrypt.checkpw(password.encode("utf-8"), user.password_hash.encode("utf-8")))
+        )
+        if not pw_ok:
+            return jsonify({"error": "Current password and MFA code required to reset active MFA."}), 401
+        existing_secret = get_custody_provider().unwrap_secret(user.mfa_secret_wrapped, user.id).decode("utf-8")
+        if not pyotp.TOTP(existing_secret).verify(mfa_code, valid_window=1):
+            return jsonify({"error": "Invalid current MFA verification code."}), 401
 
     secret = pyotp.random_base32()
     user.mfa_secret_wrapped = get_custody_provider().wrap_secret(secret.encode("utf-8"), user.id)

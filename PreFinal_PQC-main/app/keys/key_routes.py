@@ -14,7 +14,7 @@ import hashlib
 import json
 import uuid
 from datetime import datetime
-from flask import Blueprint, jsonify, request, session
+from flask import Blueprint, current_app, jsonify, request, session
 
 from app.crypto.advanced import (
     reconstruct_secret_shamir,
@@ -56,17 +56,20 @@ def _safety_number(u: User) -> str:
 
 @key_bp.route("/directory", methods=["GET"])
 def get_key_directory():
-    """Returns directory of public keys, key versions, safety numbers, and E2EE bundles."""
+    """Returns paginated directory of public keys, key versions, safety numbers, and masked handles."""
     if "user_id" not in session:
         return jsonify({"error": "Unauthorized."}), 401
 
-    users = User.query.all()
+    from app.api.routes import _mask_external_email
+    limit = min(max(request.args.get("limit", default=200, type=int) or 200, 1), 500)
+    offset = max(request.args.get("offset", default=0, type=int) or 0, 0)
+    users = User.query.order_by(User.id.asc()).limit(limit).offset(offset).all()
     key_list = []
     for u in users:
         key_list.append({
             "user_id": u.id,
             "username": u.username,
-            "email": u.email,
+            "email": _mask_external_email(u.email),
             "active_key_version": u.active_key_version or 1,
             "safety_number": _safety_number(u),
             "rsa_public_preview": (u.rsa_public_pem[:60] + "...") if u.rsa_public_pem else "N/A",
@@ -231,9 +234,10 @@ def rotate_keys():
             "custody_mode": "ENC:v2:dual",
             "safety_number": _safety_number(user),
         }), 200
-    except Exception as exc:
+    except Exception:
         db.session.rollback()
-        return jsonify({"error": f"Key rotation failed: {exc}"}), 500
+        current_app.logger.exception("Key rotation failed for user %s.", user.id)
+        return jsonify({"error": "Key rotation failed. Verify credentials and try again."}), 500
 
 
 @key_bp.route("/sessions", methods=["GET"])
@@ -291,7 +295,10 @@ def manage_e2ee_bundle():
     if any(k in forbidden for k in bundle.keys()):
         return jsonify({"error": "Private key material must never be uploaded to server."}), 400
 
-    user.e2ee_public_bundle_json = json.dumps(bundle)
+    serialized = json.dumps(bundle)
+    if len(serialized) > 32768:
+        return jsonify({"error": "E2EE public bundle exceeds 32KB limit."}), 400
+    user.e2ee_public_bundle_json = serialized
     db.session.commit()
     return jsonify({"message": "Browser zero-knowledge E2EE public key bundle published."}), 200
 
@@ -302,12 +309,12 @@ def shamir_recovery_split():
     if "user_id" not in session:
         return jsonify({"error": "Unauthorized."}), 401
     data = request.get_json(silent=True) or {}
-    threshold = int(data.get("threshold", 3))
-    total = int(data.get("total", 5))
     user = db.session.get(User, session["user_id"])
     privs = get_user_private_keys(user)
     seed_material = privs.get("x25519_priv") or b"ephemeral-recovery-seed"
     try:
+        threshold = int(data.get("threshold", 3))
+        total = int(data.get("total", 5))
         shares = split_secret_shamir(seed_material[:32], threshold=threshold, total_shares=total)
         reconstructed = reconstruct_secret_shamir(shares[:threshold])
         verified = reconstructed == seed_material[:32]
@@ -317,8 +324,9 @@ def shamir_recovery_split():
             "shares_preview": [s[:24] + "..." for s in shares],
             "reconstruction_verified": verified,
         }), 200
-    except Exception as exc:
-        return jsonify({"error": str(exc)}), 400
+    except Exception:
+        current_app.logger.warning("Shamir secret split failed for user %s.", user.id if user else "unknown")
+        return jsonify({"error": "Invalid Shamir threshold parameters."}), 400
 
 
 @key_bp.route("/zkp_verify", methods=["POST"])

@@ -7,8 +7,8 @@ __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
-instance/*.db
-instance/*.sqlite*
+.hypothesis/
+instance/
 logs/
 *.log
 .venv/

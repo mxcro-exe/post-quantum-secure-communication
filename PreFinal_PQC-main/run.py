@@ -1,46 +1,27 @@
 from app import create_app, socketio
 import os
 import socket
-import sys
-import subprocess
-import time
 
 app = create_app()
 
 def get_local_ip():
-    """Detects the usable local IPv4 address for LAN/Wi-Fi devices."""
+    """Detects the usable local IPv4 address without outbound network probes."""
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
+        return socket.gethostbyname(socket.gethostname()) or "127.0.0.1"
+    except OSError:
         return "127.0.0.1"
 
 def ensure_port_free(port):
-    """Ensures the target port is available. On Windows, terminates lingering orphan processes."""
-    if os.name == 'nt':
-        try:
-            test_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            test_sock.settimeout(0.5)
-            in_use = (test_sock.connect_ex(('127.0.0.1', port)) == 0)
-            test_sock.close()
-            
-            if in_use:
-                print(f"  [!] Port {port} is occupied by an existing process. Releasing port...")
-                cmd = f'powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique"'
-                res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-                for line in res.stdout.strip().splitlines():
-                    line = line.strip()
-                    if line.isdigit():
-                        pid = int(line)
-                        if pid != os.getpid() and pid > 4:
-                            print(f"  [*] Releasing lingering process PID {pid}...")
-                            subprocess.run(f"taskkill /F /PID {pid}", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                time.sleep(1)
-        except Exception:
-            pass
+    """Verifies target TCP port is available cleanly without spawning external kill commands."""
+    try:
+        test_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        test_sock.settimeout(0.5)
+        in_use = (test_sock.connect_ex(('127.0.0.1', int(port))) == 0)
+        test_sock.close()
+        if in_use:
+            raise RuntimeError(f"Port {int(port)} is already occupied; stop the existing process or set PORT to another port.")
+    except OSError as exc:
+        print(f"  [!] Port check skipped: {exc}")
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))

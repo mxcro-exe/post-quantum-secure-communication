@@ -338,10 +338,18 @@ class TestSecurityAndAuthorizationControls(unittest.TestCase):
         self.assertEqual(len(hist_after_ratchet), 2)
         self.assertEqual(hist_after_ratchet[1]["decrypted_content"], "Ratchet trigger frame 10")
 
-        # DoS ceiling on test_primitive & threat radar verification
+        # DoS ceiling on test_primitive & admin-only threat radar RBAC verification
         huge = self.alice.post("/api/crypto/test_primitive", json={"primitive": "SHA3-512", "text": "A" * 9000})
         self.assertEqual(huge.status_code, 400)
-        radar = self.alice.get("/api/audit/threat_radar")
+        radar_user = self.alice.get("/api/audit/threat_radar")
+        self.assertEqual(radar_user.status_code, 403)
+        with self.app.app_context():
+            u = User.query.filter_by(username="sec_alice").first()
+            u.role = "admin"
+            db.session.commit()
+        admin_c = self.app.test_client()
+        self.assertEqual(admin_c.post("/auth/login", json={"username": "sec_alice", "password": "StrongPassword!1"}).status_code, 200)
+        radar = admin_c.get("/api/audit/threat_radar")
         self.assertEqual(radar.status_code, 200)
         self.assertIn("peak_5m_anomaly_score", radar.json)
 
@@ -519,6 +527,159 @@ class TestPerimeterWafMalwareAndMfa(unittest.TestCase):
             self.client.post("/auth/login", json={"username": "mfa_alice", "password": "UltraStrong!2026", "mfa_code": totp.now()}).status_code,
             200,
         )
+        # Active MFA reset bypass blocked: /auth/mfa/setup cannot overwrite or disable active MFA without password + current TOTP
+        self.assertEqual(self.client.post("/auth/mfa/setup", json={}).status_code, 401)
+        self.client.post("/auth/logout")
+        still_enforced = self.client.post("/auth/login", json={"username": "mfa_alice", "password": "UltraStrong!2026"})
+        self.assertEqual(still_enforced.status_code, 403)
+        self.assertTrue(still_enforced.json.get("mfa_required"))
+
+    def test_hardening_regression_guards(self):
+        h_app = create_app({
+            "SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:",
+            "TESTING": True,
+            "TEST_CSRF_ENABLED": True,
+            "WTF_CSRF_ENABLED": True,
+        })
+        anon = h_app.test_client()
+        att_anon = anon.get("/api/crypto/attestation")
+        self.assertEqual(att_anon.status_code, 200)
+        self.assertEqual(att_anon.json, {"status": "ok"})
+        self.assertEqual(anon.get("/api/crypto/agility").status_code, 401)
+
+        # Register & login
+        anon.post("/auth/register", json={"username": "guard_usr", "password": "Password123!"})
+        login = anon.post("/auth/login", json={"username": "guard_usr", "password": "Password123!"})
+        csrf_tok = login.json["csrf_token"]
+        headers = {"X-CSRF-Token": csrf_tok}
+
+        # Authenticated session cannot hit benchmark without CSRF
+        self.assertEqual(anon.post("/api/benchmarks/run", json={}).status_code, 403)
+
+        # Fail-closed CSRF when session exists without csrf_token
+        with anon.session_transaction() as sess:
+            sess.pop("csrf_token", None)
+        self.assertEqual(anon.post("/api/groups", json={"name": "NoSessCsrf", "members": []}, headers=headers).status_code, 403)
+        with anon.session_transaction() as sess:
+            sess["csrf_token"] = csrf_tok
+
+        # WAF >64KB payload bypass prevention
+        huge_xss = ("A" * 70000) + "<script>alert(1)</script>"
+        waf_res = anon.post("/api/groups", json={"name": huge_xss, "members": []}, headers=headers)
+        self.assertEqual(waf_res.status_code, 403)
+
+        # Magic-byte validation for .gz and .webp + invalid inputs
+        bad_gz = anon.post(
+            "/api/files/upload",
+            data={"file": (io.BytesIO(b"not a gzip stream"), "fake.gz")},
+            content_type="multipart/form-data",
+            headers=headers,
+        )
+        self.assertEqual(bad_gz.status_code, 400)
+        bad_webp = anon.post(
+            "/api/files/upload",
+            data={"file": (io.BytesIO(b"PNG_NOT_WEBP_HEADER"), "fake.webp")},
+            content_type="multipart/form-data",
+            headers=headers,
+        )
+        self.assertEqual(bad_webp.status_code, 400)
+
+        self.assertEqual(
+            anon.post("/auth/profile", json={"email": "invalid@@bad"}, headers=headers).status_code,
+            400,
+        )
+        self.assertEqual(
+            anon.post("/api/groups", json={"name": "ValidName", "members": "not-a-list"}, headers=headers).status_code,
+            400,
+        )
+        self.assertEqual(
+            anon.post("/api/chat/preferences/pin", json={"peer_id": 999999}, headers=headers).status_code,
+            400,
+        )
+
+        # Non-dict JSON body rejected cleanly with 400 (never 500 AttributeError)
+        self.assertEqual(anon.post("/api/groups", json=["not", "a", "dict"], headers=headers).status_code, 400)
+        # Invalid Shamir threshold caught cleanly as 400 (not unhandled 500)
+        self.assertEqual(anon.post("/api/keys/shamir_backup", json={"threshold": "bad"}, headers=headers).status_code, 400)
+
+        # Personal non-@pqc.local email masking in /api/users directory + group disappearing ACL + STRICT_PQC check
+        anon.post("/auth/profile", json={"email": "alice.private@example.com"}, headers=headers)
+        peer_c = h_app.test_client()
+        peer_c.post("/auth/register", json={"username": "guard_peer", "password": "Password123!"})
+        peer_login = peer_c.post("/auth/login", json={"username": "guard_peer", "password": "Password123!"})
+        peer_headers = {"X-CSRF-Token": peer_login.json["csrf_token"]}
+        directory = peer_c.get("/api/users").json
+        self.assertEqual(next(u for u in directory if u["username"] == "guard_usr")["email"], "al***@example.com")
+
+        grp = anon.post("/api/groups", json={"name": "AclGrp", "members": [peer_login.json["user"]["id"]]}, headers=headers)
+        gid = grp.json["id"]
+        self.assertEqual(
+            peer_c.post("/api/chat/preferences/disappearing", json={"group_id": gid, "days": 1}, headers=peer_headers).status_code,
+            403,
+        )
+        self.assertEqual(
+            anon.post(
+                "/api/crypto/encrypt_message",
+                json={"peer_id": peer_login.json["user"]["id"], "message": "hi", "mode": "Classical", "sequence_number": 1},
+                headers=headers,
+            ).status_code,
+            403,
+        )
+
+        # TOTP replay protection & Socket.IO E2EE bounds check
+        import pyotp
+        mfa_setup = anon.post("/auth/mfa/setup", headers=headers).json
+        totp = pyotp.TOTP(mfa_setup["secret"])
+        self.assertEqual(anon.post("/auth/mfa/enable", json={"mfa_code": totp.now()}, headers=headers).status_code, 200)
+        replayed_code = totp.now()
+        mfa_login = anon.post("/auth/login", json={"username": "guard_usr", "password": "Password123!", "mfa_code": replayed_code})
+        self.assertEqual(mfa_login.status_code, 200)
+        headers = {"X-CSRF-Token": mfa_login.json["csrf_token"]}
+        self.assertEqual(
+            anon.post("/auth/login", json={"username": "guard_usr", "password": "Password123!", "mfa_code": replayed_code}).status_code,
+            401,
+        )
+
+        sio = socketio.test_client(h_app, flask_test_client=anon)
+        sio.get_received()
+        sio.emit("send_message", {"peer_id": 999999, "sequence_number": 1, "is_e2ee": True, "encrypted_payload": "abc"})
+        ev = sio.get_received()
+        self.assertTrue(any(e["name"] == "error" for e in ev))
+        sio.emit("send_message", {"peer_id": peer_login.json["user"]["id"], "sequence_number": 1, "is_e2ee": True, "encrypted_payload": "A" * 300000})
+        ev2 = sio.get_received()
+        self.assertTrue(any(e["name"] == "error" for e in ev2))
+        sio.disconnect()
+
+        # Key directory email masking, E2EE 32KB bundle cap, mail block & size checks, composite alg mismatch, malformed KMS
+        dir_list = peer_c.get("/api/keys/directory").json
+        self.assertEqual(next(u for u in dir_list if u["username"] == "guard_usr")["email"], "al***@example.com")
+        self.assertEqual(
+            anon.post("/api/keys/e2ee_bundle", json={"e2ee_public_bundle": {"blob": "B" * 40000}}, headers=headers).status_code,
+            400,
+        )
+        self.assertEqual(
+            anon.post("/api/mail/send", json={"recipient_email": "guard_peer", "subject": "S" * 300, "body": "ok"}, headers=headers).status_code,
+            400,
+        )
+        peer_c.post("/api/chat/preferences/block", json={"peer_id": login.json["user"]["id"]}, headers=peer_headers)
+        self.assertEqual(
+            anon.post("/api/mail/send", json={"recipient_email": "guard_peer", "subject": "Hi", "body": "Blocked check"}, headers=headers).status_code,
+            403,
+        )
+
+        # Key separation check & malformed KMS envelope + composite_verify parameter binding
+        from app.crypto.hybrid import composite_verify, composite_sign
+        from app.crypto.pqc import generate_pqc_sig_keypair
+        from app.security import get_custody_provider
+        pk87, sk87 = generate_pqc_sig_keypair("ML-DSA-87")
+        bad_sig = composite_sign(b"msg", sk87, mldsa_alg="ML-DSA-87").replace(b"ML-DSA-87", b"ML-DSA-44")
+        self.assertFalse(composite_verify(b"msg", bad_sig, pk87))
+        with h_app.app_context():
+            with self.assertRaises(ValueError):
+                get_custody_provider().unwrap_secret("ENC:v2:kms:corrupt", 1)
+            wrapped = get_custody_provider().wrap_secret(b"top-secret-material", 42)
+            h_app.config["SECRET_KEY"] = "rotated-completely-different-session-secret-key-9999"
+            self.assertEqual(get_custody_provider().unwrap_secret(wrapped, 42), b"top-secret-material")
 
     def test_audit_middle_row_deletion_csrf_and_rate_limiting(self):
         csrf_app = create_app({
