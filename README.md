@@ -1,200 +1,237 @@
 <div align="center">
 
-# QUANT — Quantum-Safe Chat, Mail & File Vault
+<img src="assets/banner.svg" alt="QUANT: Post-Quantum Secure Communication Platform" width="100%">
 
-**Private messaging, encrypted email, and a secure file vault built to stay safe even against future Quantum Computers.**
+<br>
 
-![Python](https://img.shields.io/badge/Python-3.11-3776AB?style=for-the-badge&logo=python&logoColor=white)
-![NIST PQC](https://img.shields.io/badge/NIST_PQC-ML--KEM--1024_%7C_ML--DSA--87_%7C_SLH--DSA-0EA5E9?style=for-the-badge)
-![Tests](https://img.shields.io/badge/Automated_Tests-44%2F44_Passing-10B981?style=for-the-badge)
-![Bandit](https://img.shields.io/badge/Bandit_SAST-0_Issues-10B981?style=for-the-badge)
-![CVEs](https://img.shields.io/badge/Known_CVEs-0-10B981?style=for-the-badge)
+**Quantum-safe real-time chat, encrypted email, and a hardened file vault built with NIST FIPS 203/204/205 post-quantum + classical hybrid cryptography.**
+
+![Python](https://img.shields.io/badge/Python-3.11-2563EB?style=for-the-badge&logo=python&logoColor=white)
+![Flask](https://img.shields.io/badge/Flask-3.1_%2B_SocketIO-0F766E?style=for-the-badge&logo=flask&logoColor=white)
+![NIST PQC](https://img.shields.io/badge/NIST_PQC-ML--KEM--1024_%7C_ML--DSA--87_%7C_SLH--DSA-7C3AED?style=for-the-badge)
+![Dual AEAD](https://img.shields.io/badge/AEAD-ChaCha20_%2B_AES--256--GCM_%2B_Ascon-D97706?style=for-the-badge)
+![CI](https://img.shields.io/badge/CI-Pytest_%7C_CodeQL_%7C_Bandit_%7C_Trivy-0284C7?style=for-the-badge)
+
+[**🚀 Quick Start**](#-quick-start) &nbsp;•&nbsp; [**✨ Features**](#-features) &nbsp;•&nbsp; [**🔐 Crypto Stack**](#-cryptographic-layers) &nbsp;•&nbsp; [**🧩 Architecture**](#-architecture)
 
 </div>
 
 ---
 
-## Why Does QUANT Exist? (Explained Simply)
+## 💡 Overview
 
-Imagine sending a private letter through the mail:
-* **Normal apps today** lock that letter with math that regular computers cannot break — *but* powerful **Quantum Computers** being built over the next decade will be able to crack those old locks in minutes. Attackers can even **record your encrypted chats today and unlock them years later** ("Harvest Now, Decrypt Later").
-* **QUANT locks every message, email, and file inside TWO independent safes stacked together**:
-  1. A **proven classical lock** (`X25519` & `P-384`), **plus**
-  2. A **Next-Generation Post-Quantum lock** approved by the U.S. National Institute of Standards & Technology (`ML-KEM-1024`, `ML-DSA-87`, `SLH-DSA`).
+**QUANT** (`post-quantum-secure-communication`) protects messaging, mail, and file storage against **Harvest Now, Decrypt Later** threats by combining proven classical primitives (`X25519`, `ECDH/ECDSA P-384`) with NIST-standardized post-quantum algorithms (`ML-KEM-1024`, `ML-DSA-87`, `SLH-DSA`) powered by `liboqs 0.16.0` on the backend and `@noble/post-quantum` in the browser.
 
-Even if someone breaks one lock, the second lock still protects your data.
+> [!TIP]
+> All application code, Docker manifests, Windows setup scripts, and automated tests live inside [`PreFinal_PQC-main/`](PreFinal_PQC-main/).
 
 ---
 
-## Visual Architecture & Data Flow
-
-### 1. How Your Message & File Travel Safely (End-to-End Flow)
+## 🧭 Security Perimeter & Encryption Flow
 
 ```mermaid
 flowchart LR
-    U["You (Browser App + WebCrypto + ML-KEM-1024)"]
-    G["Security Gate (WAF Firewall + Rate Limit + MFA Check)"]
-    C["Two-Safe Encryption Engine (Classical + Quantum Locks)"]
-    V["Encrypted Storage (No Plaintext Ever Saved)"]
-    P["Verified Recipient (Only They Hold Keys)"]
-
-    U -->|"1. HTTPS + CSRF + One-Time Ticket"| G
-    G -->|"2. Clean Request Verified"| C
-    C -->|"3. Locked with Dual Cipher + Signed"| V
-    V -->|"4. Delivered & Unwrapped"| P
-
-    style U fill:#0f172a,stroke:#38bdf8,stroke-width:2px,color:#f8fafc
-    style G fill:#451a03,stroke:#f59e0b,stroke-width:2px,color:#fef3c7
-    style C fill:#064e3b,stroke:#10b981,stroke-width:2px,color:#ecfdf5
-    style V fill:#1e1b4b,stroke:#818cf8,stroke-width:2px,color:#eef2ff
-    style P fill:#0c4a6e,stroke:#0ea5e9,stroke-width:2px,color:#f0f9ff
+    U(["🖥️ Browser Client<br/>WebCrypto + @noble/pq"]) -->|"1. HTTPS + CSRF + WS Ticket"| WAF{"🛡️ Entry Gate WAF<br/>SQLi, XSS, SSTI, UA & Magic-Byte"}
+    WAF -->|"Blocked / Quarantined"| BLK(["🚫 403 Reject &<br/>IDS Auto-Ban"])
+    WAF -->|"Clean Request"| AUTH(["🔐 Identity & Replay<br/>Argon2id, TOTP & Bitmap"])
+    AUTH -->|"Verified"| HYB(["⚛️ Triple-Hybrid Engine<br/>X25519 + P-384 + ML-KEM-1024"])
+    HYB -->|"Signed ML-DSA-87 + ECDSA"| AEAD(["🔒 Cascade Dual-AEAD<br/>ChaCha20 inside AES-256-GCM"])
+    AEAD -->|"Hash-Chained AuditLog"| VAULT(["🗄️ Ciphertext Storage<br/>SQLite / PostgreSQL"])
+    classDef blue fill:#2563eb,stroke:#93c5fd,color:#fff
+    classDef amber fill:#d97706,stroke:#fcd34d,color:#fff
+    classDef red fill:#dc2626,stroke:#fca5a5,color:#fff
+    classDef violet fill:#7c3aed,stroke:#c4b5fd,color:#fff
+    classDef teal fill:#0f766e,stroke:#5eead4,color:#fff
+    class U blue
+    class WAF,AUTH amber
+    class BLK red
+    class HYB,AEAD violet
+    class VAULT teal
 ```
 
 ---
 
-### 2. What Happens When a Hacker or Malware Tries to Break In?
+## ✨ Features
 
-```mermaid
-flowchart TD
-    A["Incoming Request or File Upload"] --> WAF{"Entry Gate Scanner (WAF)"}
+### ⚛️ Core Platform Capabilities
 
-    WAF -->|"SQL Injection / Script / Path Probe / sqlmap"| B1["Instant 403 Block at Door"]
-    WAF -->|"Disguised .exe / Script / ZIP Malware"| B2["Magic-Byte Malware Scanner Rejects Before Saving"]
-    WAF -->|"Too Many Bad Attempts"| B3["Auto-Quarantine Attacker IP"]
+<table>
+<tr>
+<td width="50%" valign="top">
 
-    WAF -->|"Clean Request"| AUTH{"Identity & Replay Check"}
-    AUTH -->|"Wrong Password / Missing 2FA Code"| B4["Locked Out + Timing Protection"]
-    AUTH -->|"Old Replayed or Tampered Packet"| B5["Sliding Replay Bitmap & Tag Reject Packet"]
+#### 💬 Quantum-Safe 1-to-1 & Group Chat
+Real-time Socket.IO messaging authenticated with single-use HMAC WebSocket tickets (`/auth/ws_ticket`), `X25519 + P-384 + ML-KEM-1024` handshakes, composite `ML-DSA-87 + ECDSA-P384` transcript signatures, and PQ double-ratchet key refreshes.
 
-    AUTH -->|"Verified User"| OK["Allowed Safely + Recorded in Tamper-Proof Audit Log"]
+</td>
+<td width="50%" valign="top">
 
-    style A fill:#1e293b,stroke:#94a3b8,stroke-width:2px,color:#f8fafc
-    style WAF fill:#451a03,stroke:#f59e0b,stroke-width:2px,color:#fef3c7
-    style AUTH fill:#1e1b4b,stroke:#818cf8,stroke-width:2px,color:#eef2ff
-    style B1 fill:#7f1d1d,stroke:#ef4444,stroke-width:2px,color:#fee2e2
-    style B2 fill:#7f1d1d,stroke:#ef4444,stroke-width:2px,color:#fee2e2
-    style B3 fill:#7f1d1d,stroke:#ef4444,stroke-width:2px,color:#fee2e2
-    style B4 fill:#7c2d12,stroke:#f97316,stroke-width:2px,color:#ffedd5
-    style B5 fill:#7c2d12,stroke:#f97316,stroke-width:2px,color:#ffedd5
-    style OK fill:#064e3b,stroke:#10b981,stroke-width:2px,color:#ecfdf5
-```
+#### 📧 Hybrid-Wrapped Encrypted Mail
+Confidential inbox and sent mail (`app/mail/mail_routes.py`) with encrypted subjects and fresh per-message 256-bit keys wrapped for both sender and recipient via Dual-AEAD.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+#### 📁 Malware-Screened File Vault
+Uploads pass `scan_upload_for_malware()` (`app/waf.py`) to block disguised `MZ`/PE, `ELF`, Mach-O, shebang scripts, disallowed archive entries, and script polyglots before dual-AEAD encryption and UUID storage.
+
+</td>
+<td width="50%" valign="top">
+
+#### 🔑 Dual Key Custody & Rotation
+User private keys are wrapped under `ENC:v2:dual:` (KMS master key + per-user Argon2id KEK). Key rotation (`POST /api/keys/rotate`) archives retired keys in `user_key_versions` without breaking past mail/files.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+#### 🧪 Live Attack Lab & Benchmarks
+Interactive simulator (`/api/attack/*`, `/api/benchmarks/run`) demonstrating Replay, Tamper, MITM, and Wrong-Key rejection alongside performance measurements across NIST Levels 1, 3, and 5.
+
+</td>
+<td width="50%" valign="top">
+
+#### 📜 Hash-Chained Audit & Shamir Backup
+Every security event is serialized into a `SHA3-256` hash chain with `HMAC-SHA3-512` row signatures and Merkle root verification (`/api/audit/verify`), plus `GF(256)` Shamir `t-of-n` key splitting and `P-384` Schnorr NIZKPs.
+
+</td>
+</tr>
+</table>
 
 ---
 
-### 3. How Two People Start a Quantum-Protected Chat
+## 🔐 Cryptographic Layers
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Alice as Alice (Sender)
-    participant Shield as QUANT Server & Security Gate
-    actor Bob as Bob (Receiver)
-
-    Alice->>Shield: Login (Argon2id + Optional 2FA Code) + Get One-Time Ticket
-    Alice->>Shield: Request Chat Handshake with Bob (Hybrid Level 5)
-    Shield-->>Bob: Signed Handshake Request + Ephemeral Keys
-    Bob->>Shield: Accept Handshake (Signs Transcript with ML-DSA-87 + ECDSA-P384)
-    Shield-->>Alice: Shared Secret Locked via X25519 + P-384 + ML-KEM-1024
-    Alice->>Bob: Every Message Gets Its Own Unique Key (Auto-Refreshes Every 10 Messages)
-```
-
----
-
-## Core Features at a Glance
-
-| Feature | What It Does (Plain English) | How It Stays Protected |
+| Layer | Verified Implementation (`PreFinal_PQC-main/app/crypto/`) | Details |
 | :--- | :--- | :--- |
-| **1-to-1 Private Chat** | Real-time messaging with auto-refreshing encryption keys | `X25519 + P-384 + ML-KEM-1024` handshake, per-message keys, double-ratchet every 10 messages |
-| **Group Channels** | Multi-user encrypted rooms managed by a room admin | Membership ACLs, per-group AES-256-GCM keys, ciphertext-only live broadcasts |
-| **Quantum Email** | Confidential inbox/sent mail with encrypted subjects | Fresh random 256-bit key per email wrapped for both sender & receiver (`ChaCha20 + AES-GCM`) |
-| **Encrypted File Vault** | Safe document storage with zero plaintext left on disk | Magic-byte malware scan, strict file-type allowlist, UUID filenames, sandboxed in-memory download |
-| **Account & Key Security** | Strong login, 2FA OTP, and safe key rotation | `Argon2id` + pepper passwords, `PyOTP` 2FA, non-breaking versioned key rotation archive |
-| **Live Attack Lab & Benchmarks** | Visual simulator showing real attacks failing live | Live Replay, Tamper, MITM, Wrong-Key tests + speed charts across NIST Levels 1, 3, and 5 |
-| **Tamper-Proof Audit Trail** | Tracks every login, block, and key change | Each log row is chained to the previous row (`SHA3-256`) + HMAC signed + Merkle root export |
+| **Key Exchange** | `X25519 + ECDH P-384 + ML-KEM-1024` (`hybrid.py`, `pqc.py`) | Transcript-bound `HKDF-SHA-512` combiner (`max_hybrid_encapsulate`); supports NIST Levels 1/3/5 |
+| **Signatures** | `ML-DSA-87 + ECDSA P-384 + SLH-DSA` (`pqc.py`, `classical.py`) | Composite lattice + ECC verification with stateless hash-based `SLH_DSA_PURE_SHA2_256F` backup |
+| **Symmetric AEAD** | `ChaCha20-Poly1305` inside `AES-256-GCM` + `Ascon-128a` (`symmetric.py`, `ascon_engine.py`) | Domain-separated split keys via HKDF-SHA-512; pure-Python Ascon-128a fallback available |
+| **Passwords & MFA** | `Argon2id` / `bcrypt` + `HMAC-SHA3-512` pepper + `PyOTP` (`auth/routes.py`) | Constant-time dummy hashing on unknown users, lockout tracking, and TOTP step anti-replay |
+| **Browser Hybrid E2EE** | `@noble/post-quantum` (`ML-KEM-1024`, `ML-DSA-87`) + WebCrypto `P-384` (`e2ee_client.js`) | Private keys generated in-browser and wrapped in IndexedDB under non-extractable `AES-GCM` keys |
+
+> [!NOTE]
+> **Honest Scope:** Default server-mediated handshakes cache unlocked keys briefly in volatile RAM (`_UNLOCKED_USER_KEYS` with zeroization on logout/expiry) unless browser-side `QuantE2EE` (`app/static/js/e2ee_client.js`) is used end-to-end.
 
 ---
 
-## Project Layout
+## 🚀 Quick Start
 
-```text
-PreFinal_PQC-main/
-├── app/
-│   ├── __init__.py          # App factory, ProxyFix, nonce CSP headers, security gate
-│   ├── config.py            # Environment settings & native liboqs DLL hash check
-│   ├── models.py            # Encrypted user keys, version history, mail, chat, audit DB
-│   ├── security.py          # Password checks, key vault custody, rate limits, IDS, audit chain
-│   ├── state_store.py       # Persistent replay bitmap, WS tickets, Redis/SQLite session store
-│   ├── waf.py               # Entry-gate WAF firewall & magic-byte malware scanner
-│   ├── crypto/              # ML-KEM, ML-DSA, SLH-DSA, X25519, P-384, Dual-AEAD, Ascon, Shamir, ZKP
-│   ├── auth/                # Register, constant-time login, TOTP MFA, POST logout, WS tickets
-│   ├── api/                 # Chat history, soft-delete/unsend, attack lab, benchmarks, groups
-│   ├── chat/                # Authenticated Socket.IO handshakes & PQ double-ratchet
-│   ├── mail/                # Hybrid-wrapped Dual-AEAD encrypted mail
-│   ├── files/               # Safe file vault upload & sandboxed streaming download
-│   ├── keys/                # Key rotation, E2EE prekey bundles, Shamir backup, ZKP check
-│   ├── audit/               # Audit logs, chain verification, Merkle anchor, Threat Radar
-│   ├── templates/           # Web dashboard HTML (strict nonce CSP, zero inline handlers)
-│   └── static/              # Stylesheets & self-hosted JS (incl. bundled @noble/post-quantum)
-├── deploy/nginx.conf        # HTTPS TLS 1.3 reverse proxy config for public launch
-├── docs/reports/            # Technical architecture PDFs & poster generation scripts
-├── tests/                   # Unit, integration, attack-blocking, and Hypothesis fuzz tests
-├── Dockerfile               # Hardened non-root multi-stage container (liboqs 0.16.0)
-├── docker-compose.prod.yml  # Production 3-container stack (Nginx + App + Redis)
-├── run.py / wsgi.py         # Local & production entrypoints
-├── requirements.txt         # Pinned production Python dependencies
-├── DEPLOYMENT_GUIDE.md      # Production setup, key migration & incident runbook
-├── SECURITY.md              # Vulnerability disclosure & cryptographic guarantees
-└── CHANGELOG.md             # Release notes
-```
+All runnable entrypoints reside inside **`PreFinal_PQC-main/`**.
 
----
+### 🪟 Windows One-Click Batch Scripts
+1. Double-click **`PreFinal_PQC-main\INSTALL_DEPENDENCIES.bat`** to install pinned packages.
+2. Double-click **`PreFinal_PQC-main\START_SERVER.bat`**.
+3. Open **`http://127.0.0.1:5000`**.
 
-## Quick Start (Run on Your Computer in 2 Minutes)
+### 🐧 🍎 PowerShell / Terminal
 
-### Option A: Windows One-Click Batch Scripts
-1. Double-click `INSTALL_DEPENDENCIES.bat` (installs pinned packages cleanly).
-2. Double-click `START_SERVER.bat`.
-3. Open your browser to **`http://127.0.0.1:5000`**.
-
-### Option B: PowerShell / Terminal
 ```powershell
+cd PreFinal_PQC-main
 python -m pip install -r requirements.txt
 $env:FLASK_ENV = "development"
 $env:FLASK_DEBUG = "false"
 python run.py
 ```
 
-### Option C: Public Server Launch (HTTPS + Docker)
-1. Copy `.env.example` to `.env` and fill in random `SECRET_KEY`, `QUANT_KMS_MASTER_KEY`, `REDIS_PASSWORD`, `ALLOWED_ORIGINS`, and `TRUSTED_HOSTS`.
-2. Update your domain name and SSL cert paths in `deploy/nginx.conf`.
-3. Launch the hardened container stack:
+<details>
+<summary><b>🐳 Production Docker Compose Stack & Automated Verification</b></summary>
+
+<br>
+
+**1. Launch the 4-Container Production Stack (`quant_nginx`, `quant_app`, `quant_postgres`, `quant_redis`)**
+
 ```bash
+cd PreFinal_PQC-main
+cp .env.example .env
+# Populate SECRET_KEY, QUANT_KMS_MASTER_KEY, POSTGRES_PASSWORD, REDIS_PASSWORD, ALLOWED_ORIGINS, TRUSTED_HOSTS
+# Update TLS cert paths and domain in deploy/nginx.conf
 docker compose -f docker-compose.prod.yml up -d --build
 ```
-See [`DEPLOYMENT_GUIDE.md`](DEPLOYMENT_GUIDE.md) for the complete server firewall, Cloudflare, key-rotation, and incident response checklist.
+
+**2. Local Test Suite (`PreFinal_PQC-main/tests/`)**
+
+```bash
+cd PreFinal_PQC-main
+python -m pip install -r requirements-dev.txt
+python -m pytest tests -v
+```
+
+CI workflow (`.github/workflows/security-ci.yml`) additionally configures `pytest`, `CodeQL`, `Bandit`, `Semgrep`, `pip-audit`, `CycloneDX` SBOM generation, `Gitleaks`, and `Trivy` container scanning.
+
+</details>
 
 ---
 
-## Technical Security Summary & Honest Scope
+## 🧩 Architecture
+
+```mermaid
+flowchart LR
+    CLIENT["🌐 Web App & Socket.IO<br/>Nonce CSP + QuantE2EE"] <-->|"TLS 1.3 / ProxyFix"| NGINX["🛡️ Nginx Reverse Proxy<br/>deploy/nginx.conf"]
+    NGINX <--> APP["⚡ Flask + SocketIO<br/>WAF, Auth, Chat, Mail, Files"]
+    APP <--> CRYPTO["⚛️ Crypto Core<br/>liboqs 0.16.0 + Cryptography"]
+    APP <--> STATE["⏱️ State & Rate Store<br/>Redis TLS / Replay Bitmap"]
+    APP <--> DB["🗄️ Persistent DB<br/>PostgreSQL 16 / SQLite"]
+    classDef blue fill:#2563eb,stroke:#93c5fd,color:#fff
+    classDef amber fill:#d97706,stroke:#fcd34d,color:#fff
+    classDef violet fill:#7c3aed,stroke:#c4b5fd,color:#fff
+    classDef teal fill:#0f766e,stroke:#5eead4,color:#fff
+    class CLIENT blue
+    class NGINX,APP amber
+    class CRYPTO violet
+    class STATE,DB teal
+```
 
 <details>
-<summary><strong>Click to view Cryptographic Bit-Security & Verification Metrics</strong></summary>
+<summary><b>📁 Project Structure</b></summary>
 
-| Layer | Algorithms Used | Classical Strength | Quantum Strength |
-| :--- | :--- | :--- | :--- |
-| **Key Exchange** | `X25519 + ECDH P-384 + ML-KEM-1024` | 256-bit | **256-bit** (NIST Category 5) |
-| **Signatures** | `ML-DSA-87 + ECDSA P-384 + SLH-DSA` | 256-bit | **256-bit** (Lattice + Hash backup) |
-| **File & Mail Encryption** | `ChaCha20-Poly1305` inside `AES-256-GCM` | 256-bit | **128-bit** (Grover resistant) |
-| **Passwords & Locks** | `Argon2id + HMAC-SHA3-512` pepper + `PyOTP` MFA | Memory-hard >= 128-bit | Resistant to GPU & Quantum speedups |
-| **Browser Hybrid E2EE** | `@noble/post-quantum` (`ML-KEM-1024`/`ML-DSA-87`) + WebCrypto `P-384` | 256-bit | **256-bit** KEM/Sig |
+<br>
 
-**Local Verification Results:**
-* `python -m pytest tests -v` → **44 / 44 tests passed** (unit, integration, WAF/malware blocking, MFA, replay, key rotation, IDS quarantine, and Hypothesis fuzzing).
-* `bandit -r app -f txt` → **0 High / 0 Medium / 0 Low** issues across **7,115 lines of Python**.
-* `pip-audit -r requirements.txt` → **No known vulnerabilities found** (0 CVEs).
-
-**Honest Boundaries:**
-* **Default vs. Browser-Only E2EE:** Default chat handshakes use server-mediated unlocked session keys (`_UNLOCKED_USER_KEYS`) in short-TTL volatile RAM unless browser-side `QuantE2EE` (`app/static/js/e2ee_client.js`) is explicitly used end-to-end.
-* **Infrastructure Controls:** Public hosting still requires HTTPS termination (`deploy/nginx.conf`), a secrets manager / protected `.env`, DDoS edge protection (such as Cloudflare), and keeping OS/host dependencies patched.
+```text
+post-quantum-secure-communication/
+├── assets/
+│   └── banner.svg                 # Custom 1200x360 QUANT PQC Suite SVG banner
+├── PreFinal_PQC-main/
+│   ├── .github/workflows/
+│   │   └── security-ci.yml        # Pytest + liboqs build, CodeQL, Bandit, Semgrep, pip-audit, Gitleaks, Trivy
+│   ├── app/
+│   │   ├── __init__.py            # App factory, ProxyFix, nonce CSP, origin/CSRF checks
+│   │   ├── config.py              # Config loader & native liboqs DLL path/hash check
+│   │   ├── models.py              # Users, UserKeyVersion, Message, Email, Attachment, Group, AuditLog
+│   │   ├── security.py            # ENC:v2:dual custody, rate limits, IDS quarantine, hash-chained audit
+│   │   ├── state_store.py         # Replay bitmap, single-use WS tickets, Redis/SQLite store
+│   │   ├── waf.py                 # Entry-gate WAF & magic-byte malware scanner
+│   │   ├── crypto/                # ML-KEM, ML-DSA, SLH-DSA, X25519, P-384, Dual-AEAD, Ascon, Shamir, ZKP + bin/*.dll
+│   │   ├── auth/routes.py         # Argon2id login, TOTP MFA, CSRF, POST logout, ws_ticket
+│   │   ├── api/routes.py          # Chat history, soft-delete, attack lab, benchmarks, groups
+│   │   ├── chat/events.py         # Authenticated Socket.IO handshakes & PQ double-ratchet
+│   │   ├── mail/mail_routes.py    # Hybrid-wrapped Dual-AEAD encrypted mail
+│   │   ├── files/file_routes.py   # Safe vault upload & sandboxed download
+│   │   ├── keys/key_routes.py     # Key rotation, prekey bundles, Shamir backup, ZKP verification
+│   │   ├── audit/audit_routes.py  # Audit logs, chain verification, Merkle anchor
+│   │   ├── templates/index.html   # Nonce-protected single-page dashboard
+│   │   └── static/                # CSS, Lucide, Chart.js, Three.js, Socket.IO, @noble/pq, e2ee_client.js
+│   ├── deploy/nginx.conf          # TLS 1.3 Nginx reverse proxy configuration
+│   ├── docs/reports/              # Technical PDFs & report generator scripts
+│   ├── tests/                     # 7 test suites (crypto, integration, handshake, attacks, Hypothesis fuzzing)
+│   ├── Dockerfile                 # Multi-stage hardened non-root container (liboqs 0.16.0)
+│   ├── docker-compose.prod.yml    # Production stack: Nginx + Flask App + PostgreSQL 16 + Redis 7.4
+│   ├── INSTALL_DEPENDENCIES.bat / START_SERVER.bat
+│   ├── run.py / wsgi.py
+│   ├── requirements.txt / requirements-dev.txt
+│   ├── DEPLOYMENT_GUIDE.md / SECURITY.md / CHANGELOG.md
+│   └── README.md                  # Nested module README (left untouched)
+└── README.md                      # Root documentation
+```
 
 </details>
+
+---
+
+<div align="center">
+
+**QUANT — Hybrid Classical + Post-Quantum Security** ⚛️
+
+</div>

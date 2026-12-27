@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-label="QUANT: Post-Quantum Secure Chat, Mail, and File Vault">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#050816"/>
+      <stop offset="0.52" stop-color="#18124a"/>
+      <stop offset="1" stop-color="#062840"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="0.5" stop-color="#a78bfa"/>
+      <stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="coreFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#22d3ee" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#a78bfa" stop-opacity="0.1"/>
+    </linearGradient>
+    <clipPath id="card"><rect width="1200" height="360" rx="28"/></clipPath>
+  </defs>
+  <style>
+    text { font-family: -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+    .float { animation: float 6s ease-in-out infinite; }
+    .late { animation-delay: -3s; }
+    .orbit { animation: orbit 16s linear infinite; transform-origin: 0px 0px; }
+    @keyframes float { 50% { transform: translateY(-10px); } }
+    @keyframes orbit { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .float, .orbit { animation: none; } }
+  </style>
+  <g clip-path="url(#card)">
+    <rect width="1200" height="360" fill="url(#bg)"/>
+    <circle class="float" cx="1080" cy="42" r="165" fill="#a78bfa" opacity="0.17"/>
+    <circle class="float late" cx="775" cy="360" r="145" fill="#22d3ee" opacity="0.14"/>
+    <circle class="float late" cx="42" cy="24" r="96" fill="#34d399" opacity="0.12"/>
+    <g stroke="#a78bfa" stroke-opacity="0.14" stroke-width="1.2">
+      <line x1="840" y1="52" x2="950" y2="95"/><line x1="950" y1="95" x2="1128" y2="74"/>
+      <line x1="840" y1="300" x2="950" y2="265"/><line x1="950" y1="265" x2="1128" y2="290"/>
+      <line x1="840" y1="52" x2="840" y2="300"/><line x1="1128" y1="74" x2="1128" y2="290"/>
+    </g>
+  </g>
+  <text x="72" y="146" font-size="70" font-weight="800" fill="#ffffff">QUANT <tspan fill="url(#ink)">PQC Suite</tspan></text>
+  <text x="74" y="198" font-size="24" fill="#c7d2fe">Quantum-safe chat, encrypted mail &amp; vault with hybrid FIPS 203-205.</text>
+  <g font-size="16" font-weight="600" fill="#ffffff" text-anchor="middle">
+    <rect x="74" y="238" width="146" height="40" rx="20" fill="#22d3ee" fill-opacity="0.15" stroke="#22d3ee" stroke-opacity="0.38"/>
+    <text x="147" y="263">ML-KEM-1024</text>
+    <rect x="234" y="238" width="134" height="40" rx="20" fill="#a78bfa" fill-opacity="0.15" stroke="#a78bfa" stroke-opacity="0.38"/>
+    <text x="301" y="263">ML-DSA-87</text>
+    <rect x="382" y="238" width="126" height="40" rx="20" fill="#34d399" fill-opacity="0.14" stroke="#34d399" stroke-opacity="0.38"/>
+    <text x="445" y="263">SLH-DSA</text>
+    <rect x="522" y="238" width="136" height="40" rx="20" fill="#ffffff" fill-opacity="0.11" stroke="#ffffff" stroke-opacity="0.24"/>
+    <text x="590" y="263">Dual-AEAD</text>
+  </g>
+  <g transform="translate(1000 182)">
+    <circle r="96" fill="#ffffff" opacity="0.06"/>
+    <g class="orbit">
+      <ellipse rx="88" ry="34" fill="none" stroke="#22d3ee" stroke-width="2.2" opacity="0.7" transform="rotate(30)"/>
+      <ellipse rx="88" ry="34" fill="none" stroke="#a78bfa" stroke-width="2.2" opacity="0.7" transform="rotate(-30)"/>
+      <ellipse rx="88" ry="34" fill="none" stroke="#34d399" stroke-width="2.2" opacity="0.6" transform="rotate(90)"/>
+    </g>
+    <path d="M0 -44 L36 -28 V8 C36 30 18 45 0 53 C-18 45 -36 30 -36 8 V-28 Z" fill="url(#coreFill)" stroke="url(#ink)" stroke-width="3.5" stroke-linejoin="round"/>
+    <rect x="-13" y="-3" width="26" height="22" rx="5" fill="#22d3ee"/>
+    <path d="M-8 -3 V-11 A8 8 0 0 1 8 -11 V-3" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>
+    <circle cx="0" cy="8" r="3" fill="#050816"/>
+  </g>
+</svg>
