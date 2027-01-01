@@ -9,6 +9,9 @@
 ![Flask](https://img.shields.io/badge/Flask-3.1.3_%2B_Socket.IO-0F172A?style=for-the-badge&logo=flask&logoColor=white)
 ![Pytest](https://img.shields.io/badge/Tests-73_Passing-10B981?style=for-the-badge)
 
+[![Author](https://img.shields.io/badge/BUILT_BY-mxcro--exe-0F172A?style=for-the-badge&logo=github)](https://github.com/mxcro-exe)
+[![License](https://img.shields.io/badge/LICENSE-PROPRIETARY_%C2%A9_mxcro-EF4444?style=for-the-badge)](./LICENSE)
+
 </div>
 
 ---
@@ -83,6 +86,15 @@ Includes: `test_crypto.py`, `test_real_crypto_attacks.py`, `test_security_and_fu
 - **`PreFinal_PQC-main/`** — Prior milestone snapshot retained in repo
 - **[`PQC-main final.zip` (19.17 MB)](./PQC-main%20final.zip)** — Bundled directly inside repo root
 - **Hygiene:** Local `instance/.dev_secret_key` is excluded from both Git and the zip — copy `.env.example` and generate fresh keys before deployment.
+
+---
+
+## License & Author
+
+**Built & Maintained by [mxcro (`mxcro-exe`)](https://github.com/mxcro-exe)**  
+**Copyright © 2026–2027 mxcro (mxcro-exe). All Rights Reserved.**
+
+This project (*QUANT — Post-Quantum Encrypted Communication Suite*) is distributed under a **Proprietary Software License — All Rights Reserved**. See [`LICENSE`](./LICENSE) for full terms, third-party exclusions, and authorization contact details.
 
 <div align="center">
 <br/>
