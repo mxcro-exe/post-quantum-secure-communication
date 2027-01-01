@@ -1,60 +1,90 @@
 <div align="center">
 
-<img src="./assets/live-banner.svg" alt="QUANT PQC Live Animated Banner" width="100%"/>
+<img src="./assets/live-banner.svg" alt="QUANT Post-Quantum Cryptography Seal" width="100%"/>
 
 <br/>
 
-[![Download](https://img.shields.io/badge/PACKAGE-DOWNLOAD-38BDF8?style=for-the-badge&logo=github)](./PQC-main%20final.zip)
-[![Owner](https://img.shields.io/badge/MAINTAINER-mxcro--exe-0F172A?style=for-the-badge&logo=github)](https://github.com/mxcro-exe)
-![Status](https://img.shields.io/badge/STATUS-QUANTUM_SAFE-10B981?style=for-the-badge)
+[![Bundle](https://img.shields.io/badge/IN_REPO_BUNDLE-PQC--main_final.zip_(19.17_MB)-38BDF8?style=for-the-badge&logo=github)](./PQC-main%20final.zip)
+![NIST PQC](https://img.shields.io/badge/NIST_PQC-ML--KEM--1024_%7C_ML--DSA--87-818CF8?style=for-the-badge)
+![Flask](https://img.shields.io/badge/Flask-3.1.3_%2B_Socket.IO-0F172A?style=for-the-badge&logo=flask&logoColor=white)
+![Pytest](https://img.shields.io/badge/Tests-73_Passing-10B981?style=for-the-badge)
 
 </div>
 
 ---
 
-## Overview
+## Abstract — Defeating "Harvest Now, Decrypt Later"
 
-**End-to-end post-quantum encrypted communication suite** featuring 1:1 chat, multi-party group channels, secure mail, and a zero-knowledge file wallet — powered by **Flask + Socket.IO + liboqs** implementing NIST PQC standards (**ML-KEM-1024, ML-DSA-87, SLH-DSA**).
+Classical messaging relies on RSA and Elliptic-Curve cryptography, vulnerable to future fault-tolerant quantum computers running Shor's algorithm. **QUANT** pairs battle-tested classical primitives with **NIST-standardized Post-Quantum Cryptography (PQC)** inside a single zero-knowledge web & Windows desktop suite (`pywebview` + Edge WebView2 + System Tray).
 
-> **Package Download:** [Download `PQC-main final.zip` (19.17 MB)](./PQC-main%20final.zip)
+<div align="center">
+<img src="./assets/showcase.svg" alt="QUANT Client-Side Hybrid Handshake" width="100%"/>
+</div>
 
-## Key Highlights
+---
 
-- **NIST Post-Quantum Cryptography** — Hybrid quantum-resistant key encapsulation & digital signatures.
-- **4 Modules in One Suite** — Chat, Group Channels, Encrypted Mail & Zero-Knowledge File Wallet.
-- **Hardened Transport** — HTTPS TLS 1.3 + Socket.IO real-time messaging + automated Pytest suite.
-- **Production-Style Packaging** — Ready-to-deploy source tree and bundled `PQC-main final.zip`.
+## Cryptographic Specification Matrix
 
-## Architecture
+| Security Layer | Algorithms Implemented | Guarantee |
+| :--- | :--- | :--- |
+| **Hybrid Key Encapsulation** | `X25519` + `ML-KEM-1024` / `ML-KEM-768` (`HKDF` combiner) | Remains secure unless *both* classical and lattice schemes break |
+| **Digital Signatures** | `ML-DSA-87`, `ML-DSA-65`, `SLH-DSA`, `ECDSA-P384` | Every handshake, message & profile edit is signed before transmit and verified before decrypt |
+| **Symmetric Payload Cipher** | `AES-256-GCM` (random 96-bit nonce) + `Ascon` dependency | Authenticated confidentiality; tampering triggers instant block alert |
+| **Ratcheting & Privacy** | X3DH Pre-Key Bundles (`OTPks`), Double Ratchet, Sealed Sender | Asynchronous offline delivery, forward secrecy & metadata protection |
+| **Session Lifecycle** | **15-Minute Session TTL** + mandatory re-handshake | Limits key exposure windows automatically |
+| **Client Execution** | `@noble/post-quantum` + Web Crypto API + `IndexedDB` | Relay server only sees opaque ciphertext — zero-knowledge storage |
+| **Server Defense** | `app/waf.py`, `app/phishing_firewall.py`, `bcrypt`, `PyOTP` 2FA, `limits` | Rate limiting, WAF filtering & phishing inspection |
 
-```mermaid
-flowchart LR
-  C1["Client A"] --> KEM["ML-KEM-1024 + ML-DSA-87"]
-  KEM --> SRV["Flask + Socket.IO (TLS 1.3)"]
-  SRV --> C2["Client B / Group / Vault"]
-```
+---
 
-## Structure
+## The Four Integrated Communication Modules
 
-| Component | Details |
-|---|---|
-| **Contents** | `PQC-main final/`, `PQC-main final.zip`, `assets/live-banner.svg` |
-| **Visuals** | `assets/live-banner.svg` & `assets/footer-wave.svg` |
-| **Release Package** | [Download `PQC-main final.zip` (19.17 MB)](./PQC-main%20final.zip) |
+1. **Encrypted 1:1 Chat** — Client-side E2EE with read receipts, live `user_online`/`user_offline` presence, tamper alerts & automatic 15-min TTL re-handshake.
+2. **Multi-Party Group Channels** — Synchronized group PQC handshake (`Execute Handshake`), per-message sender avatar/`@username`, unread badges & creator-only group image control (`403 Forbidden` server-side for non-creators).
+3. **Secure Mail** — Quantum-resistant encrypted email threads and attachments.
+4. **Zero-Knowledge File Vault / Wallet** — Encrypts files client-side before upload; server never holds decryption keys.
 
-## Quick Start
+---
+
+## Installation, Running & Desktop Packaging
 
 ```powershell
 cd "PQC-main final/PQC-main"
+
+# Option 1: Automated Windows scripts
+INSTALL_DEPENDENCIES.bat
+START_SERVER.bat
+
+# Option 2: Manual Python setup (Python 3.11.9 + liboqs-python 0.16.0)
 pip install -r requirements.txt
+npm install
+node scripts/build_prod_assets.mjs
 python run.py
+
+# Build standalone Windows Desktop App (.exe with System Tray + WebView2)
+BUILD_EXE.bat
+
+# Run production Docker stack (with Nginx TLS proxy)
+docker compose -f docker-compose.prod.yml up --build
 ```
 
-## Notes
+### Verification Test Suite (`PQC-main/tests/`)
+15 dedicated test files covering real crypto attacks, fuzzing, phishing firewall, client E2EE, interactive handshake, group permissions, avatar/wallet, and presence TTL:
+```powershell
+pytest
+```
+Includes: `test_crypto.py`, `test_real_crypto_attacks.py`, `test_security_and_fuzz.py`, `test_client_e2ee.py`, `test_interactive_handshake.py`, `test_group_and_delete.py`, `test_mail_chat_vault_v14.py`, `test_phishing_firewall.py`, `test_v10..v12*.py`.
 
-> Local instance secret keys are excluded — generate fresh keys on deployment.
+---
+
+## Package Structure & Hygiene
+
+- **`PQC-main final/PQC-main/`** — Primary production codebase (`app/`, `scripts/`, `deploy/nginx.conf`, `docs/`, `tests/`, `SECURITY.md`, `DEPLOYMENT_GUIDE.md`, `CHANGELOG.md`)
+- **`PreFinal_PQC-main/`** — Prior milestone snapshot retained in repo
+- **[`PQC-main final.zip` (19.17 MB)](./PQC-main%20final.zip)** — Bundled directly inside repo root
+- **Hygiene:** Local `instance/.dev_secret_key` is excluded from both Git and the zip — copy `.env.example` and generate fresh keys before deployment.
 
 <div align="center">
 <br/>
-<img src="./assets/footer-wave.svg" alt="QUANT PQC Footer" width="100%"/>
+<img src="./assets/footer-wave.svg" alt="QUANT Lattice Footer" width="100%"/>
 </div>
